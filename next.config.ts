@@ -13,7 +13,10 @@ const nextConfig: NextConfig = {
   async redirects() {
     // 路由整理前的舊網址（書籤相容）
     return [
-      { source: "/import", destination: "/expenses/import", permanent: true },
+      { source: "/import", destination: "/expenses", permanent: true },
+      // 匯入頁已併入明細頁的新增面板
+      { source: "/expenses/import", destination: "/expenses", permanent: true },
+      { source: "/family/import", destination: "/family", permanent: true },
       {
         source: "/recurring",
         destination: "/expenses/recurring",

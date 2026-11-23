@@ -6,6 +6,7 @@ import { BookkeepingChartsPanel } from "@/app/bookkeeping-charts-panel";
 import { BudgetAlert } from "@/app/budget-alert";
 import { CategorySelect } from "@/app/category-select";
 import { DeleteButton } from "@/app/delete-button";
+import { ExpenseAddModes } from "@/app/expense-add-modes";
 import { MonthPicker } from "@/app/month-picker";
 import { SubmitButton } from "@/app/submit-button";
 import { getDb } from "@/db";
@@ -151,6 +152,8 @@ export default async function Home({
         )}
 
         <AddPanel title="支出明細" buttonLabel="新增支出">
+        <ExpenseAddModes
+          manual={
         <form
           action={addExpense}
           className="mt-3 grid grid-cols-2 gap-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10 sm:grid-cols-[10rem_1fr_7rem_auto_auto]"
@@ -195,6 +198,8 @@ export default async function Home({
             新增
           </SubmitButton>
         </form>
+          }
+        />
         </AddPanel>
 
         {categorySummary.length > 0 && (

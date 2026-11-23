@@ -12,9 +12,8 @@ export function FamilyImportForm() {
   );
 
   return (
-    <section className="mt-6 rounded-2xl bg-white dark:bg-gray-900 p-6 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10">
-      <h2 className="text-sm font-medium text-gray-950 dark:text-gray-50">匯入台新帳單 PDF</h2>
-      <p className="mt-1 text-xs leading-5 text-gray-400 dark:text-gray-500">
+    <section className="mt-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10">
+      <p className="text-xs leading-5 text-gray-400 dark:text-gray-500">
         支援綜合對帳單與信用卡電子帳單，自動辨識種類；重複匯入會自動去重。密碼即銀行寄送通知中的開檔密碼，僅用於解析、不會儲存。
       </p>
       <form action={formAction} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center">

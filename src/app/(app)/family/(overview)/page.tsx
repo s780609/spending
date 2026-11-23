@@ -15,8 +15,10 @@ import {
   updateFamilyCardCategory,
   updateFamilyTransactionCategory,
 } from "@/app/actions";
+import { AddPanel } from "@/app/add-panel";
 import { CategorySelect } from "@/app/category-select";
 import { FamilyChartsPanel } from "@/app/family-charts-panel";
+import { FamilyImportForm } from "@/app/family-import-form";
 import { MonthPicker } from "@/app/month-picker";
 import { getDb } from "@/db";
 import {
@@ -159,6 +161,10 @@ export default async function FamilyPage({
             }
           />
         )}
+
+        <AddPanel title="帳單" buttonLabel="匯入帳單 PDF">
+          <FamilyImportForm />
+        </AddPanel>
 
         {/* ===== 帳戶往來明細 ===== */}
         <details className="group mt-8">
