@@ -209,6 +209,24 @@ export const maintenanceRecords = pgTable("maintenance_records", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
+/** 待繳款項（如可延後繳的健保費）：繳費前不算支出，標記已繳時才產生記帳支出 */
+export const payables = pgTable("payables", {
+  id: serial("id").primaryKey(),
+  /** 名目，如「健保費 2026/01-06」 */
+  name: text("name").notNull(),
+  amount: numeric("amount", { precision: 12, scale: 2 }).notNull(),
+  /** 繳費期限 YYYY-MM-DD */
+  dueDate: date("due_date").notNull(),
+  /** 標記已繳時產生支出所用的分類 */
+  category: text("category").notNull().default("保險"),
+  note: text("note"),
+  /** 實際繳費日 YYYY-MM-DD，未繳為 null */
+  paidOn: date("paid_on"),
+  /** 標記已繳時建立的記帳支出 id，取消已繳時一起刪 */
+  expenseId: integer("expense_id"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
 export const expensesRelations = relations(expenses, ({ many }) => ({
   items: many(expenseItems),
 }));

@@ -28,6 +28,7 @@ import {
   holdings,
   loans,
   maintenanceRecords,
+  payables,
   recurringExpenses,
 } from "@/db/schema";
 import { shiftMonth } from "@/lib/dates";
@@ -185,6 +186,86 @@ export async function deleteRecurring(id: number) {
     .delete(recurringExpenses)
     .where(eq(recurringExpenses.id, id));
   revalidatePath("/expenses/recurring");
+}
+
+export async function addPayable(formData: FormData) {
+  const name = String(formData.get("name") ?? "").trim();
+  const amount = Number(formData.get("amount"));
+  const dueDate = String(formData.get("dueDate") ?? "");
+  const categoryRaw = String(formData.get("category") ?? "");
+  const note = String(formData.get("note") ?? "").trim();
+
+  if (!name || !Number.isFinite(amount) || amount <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+    return;
+  }
+
+  await getDb()
+    .insert(payables)
+    .values({
+      name,
+      amount: String(amount),
+      dueDate,
+      category: isCategory(categoryRaw) ? categoryRaw : DEFAULT_CATEGORY,
+      note: note || null,
+    });
+  revalidatePath("/expenses/payables");
+  revalidatePath("/expenses");
+}
+
+/** 刪除待繳款項；已繳時產生的支出保留在記帳中 */
+export async function deletePayable(id: number) {
+  await getDb().delete(payables).where(eq(payables.id, id));
+  revalidatePath("/expenses/payables");
+  revalidatePath("/expenses");
+}
+
+/** 標記已繳：以繳費日產生一筆記帳支出（現金繳，算記帳頁支出） */
+export async function markPayablePaid(formData: FormData) {
+  const id = Number(formData.get("id"));
+  const paidOn = String(formData.get("paidOn") ?? "");
+  if (!Number.isInteger(id) || !/^\d{4}-\d{2}-\d{2}$/.test(paidOn)) {
+    return;
+  }
+
+  const db = getDb();
+  const [payable] = await db.select().from(payables).where(eq(payables.id, id));
+  if (!payable || payable.paidOn) {
+    return;
+  }
+
+  const [expense] = await db
+    .insert(expenses)
+    .values({
+      date: paidOn,
+      vendor: payable.name,
+      amount: payable.amount,
+      category: payable.category,
+    })
+    .returning({ id: expenses.id });
+  await db
+    .update(payables)
+    .set({ paidOn, expenseId: expense.id })
+    .where(eq(payables.id, id));
+  revalidatePath("/expenses/payables");
+  revalidatePath("/expenses");
+}
+
+/** 取消已繳：刪掉當初產生的支出，回到未繳 */
+export async function undoPayablePaid(id: number) {
+  const db = getDb();
+  const [payable] = await db.select().from(payables).where(eq(payables.id, id));
+  if (!payable) {
+    return;
+  }
+  if (payable.expenseId != null) {
+    await db.delete(expenses).where(eq(expenses.id, payable.expenseId));
+  }
+  await db
+    .update(payables)
+    .set({ paidOn: null, expenseId: null })
+    .where(eq(payables.id, id));
+  revalidatePath("/expenses/payables");
+  revalidatePath("/expenses");
 }
 
 export async function addBudget(formData: FormData) {

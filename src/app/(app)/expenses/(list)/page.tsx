@@ -1,4 +1,4 @@
-import { and, desc, gte, lt, sql } from "drizzle-orm";
+import { and, desc, gte, isNull, lt, lte, sql } from "drizzle-orm";
 import Link from "next/link";
 import { addExpense } from "@/app/actions";
 import { AddPanel } from "@/app/add-panel";
@@ -9,11 +9,12 @@ import { DeleteButton } from "@/app/delete-button";
 import { MonthPicker } from "@/app/month-picker";
 import { SubmitButton } from "@/app/submit-button";
 import { getDb } from "@/db";
-import { expenses } from "@/db/schema";
+import { expenses, payables } from "@/db/schema";
 import { getBudgetStatus } from "@/lib/budget-query";
 import { CATEGORIES, isCategory } from "@/lib/categories";
 import { shiftMonth, todayTaipei } from "@/lib/dates";
 import { generateRecurringExpenses } from "@/lib/generate-recurring";
+import { duePayablesSummary } from "@/lib/payables";
 
 function formatAmount(value: string | number): string {
   return Math.round(Number(value)).toLocaleString("zh-TW");
@@ -40,6 +41,14 @@ export default async function Home({
   const overBudget = currentBudget.filter((s) => s.over);
 
   const db = getDb();
+  // 待繳提醒：逾期或今年到期、尚未繳的款項
+  const duePayables = duePayablesSummary(
+    await db
+      .select({ dueDate: payables.dueDate, paidOn: payables.paidOn, amount: payables.amount })
+      .from(payables)
+      .where(and(isNull(payables.paidOn), lte(payables.dueDate, `${today.slice(0, 4)}-12-31`))),
+    today,
+  );
   const rows = await db.query.expenses.findMany({
     where: and(
       gte(expenses.date, `${month}-01`),
@@ -101,6 +110,17 @@ export default async function Home({
   return (
     <>
         <BudgetAlert overBudget={overBudget} today={today} />
+        {duePayables.count > 0 && (
+          <Link
+            href="/expenses/payables"
+            className="mt-5 flex items-center justify-between gap-3 rounded-xl bg-amber-50 dark:bg-amber-950/20 px-4 py-3 text-sm ring-1 ring-inset ring-amber-500/20 dark:ring-amber-400/30 hover:bg-amber-100 dark:hover:bg-amber-950/40"
+          >
+            <span className="text-amber-800 dark:text-amber-300">
+              今年有 {duePayables.count} 筆待繳款項，合計 {formatAmount(duePayables.total)}
+            </span>
+            <span className="shrink-0 text-amber-700 dark:text-amber-400">前往 →</span>
+          </Link>
+        )}
         <div className="mt-5 flex flex-wrap items-end justify-between gap-4">
           <div className="flex items-center gap-2">
             <Link
