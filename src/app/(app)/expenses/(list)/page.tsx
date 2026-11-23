@@ -80,16 +80,9 @@ export default async function Home({
     .from(expenses)
     .groupBy(monthExpr, expenses.category);
 
-  // 主卡預算條：檢視月份有設預算的分類合計
-  const viewedBudget =
-    month === today.slice(0, 7) ? currentBudget : await getBudgetStatus(month);
+  // 主卡預算條：檢視月份每個有設預算的分類各一條
   const budget =
-    viewedBudget.length > 0
-      ? {
-          budget: viewedBudget.reduce((s, b) => s + b.budget, 0),
-          spent: viewedBudget.reduce((s, b) => s + b.spent, 0),
-        }
-      : null;
+    month === today.slice(0, 7) ? currentBudget : await getBudgetStatus(month);
 
   const total = rows.reduce((sum, row) => sum + Number(row.amount), 0);
   const byCategory = new Map<string, number>();

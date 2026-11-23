@@ -33,7 +33,8 @@ export function ChangeBadge({
 
 /**
  * 主卡：大數字＋說明行，下方可放比例條。
- * segments：多段比例條（如帳戶／信用卡）；meter：單一使用率條（如預算）
+ * segments：多段比例條（如帳戶／信用卡）；meter：單一使用率條（如負債比）；
+ * meters：多條小使用率條（如逐分類預算），超過 100% 變紅
  */
 export function SpendingHero({
   label,
@@ -41,6 +42,7 @@ export function SpendingHero({
   lines,
   segments,
   meter,
+  meters,
 }: {
   label: string;
   value: number;
@@ -48,6 +50,7 @@ export function SpendingHero({
   lines: ReactNode[][];
   segments?: { key: string; label: string; value: number; color: string }[];
   meter?: { ratio: number; label: string };
+  meters?: { key: string; label: string; detail: string; ratio: number }[];
 }) {
   const segTotal = segments?.reduce((s, x) => s + Math.max(x.value, 0), 0) ?? 0;
   const meterPct = meter ? Math.min(100, Math.max(0, meter.ratio * 100)) : 0;
@@ -113,6 +116,30 @@ export function SpendingHero({
             {meter.label}
           </p>
         </>
+      )}
+
+      {meters && meters.length > 0 && (
+        <div className="sensitive mt-4 space-y-2.5">
+          {meters.map((m) => {
+            const width = Math.min(100, Math.max(0, m.ratio * 100));
+            const over = m.ratio > 1;
+            const color = over ? "bg-red-500" : m.ratio > 0.8 ? "bg-amber-500" : "bg-sky-500";
+            return (
+              <div key={m.key}>
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <span className="text-gray-600 dark:text-gray-400">{m.label}</span>
+                  <span className={over ? "font-medium text-red-600 dark:text-red-400" : "text-gray-600 dark:text-gray-400"}>
+                    {m.detail}
+                  </span>
+                </div>
+                <div className="mt-1 flex h-1.5 gap-0.5">
+                  {width > 0 && <div className={`rounded-full ${color}`} style={{ width: `${width}%` }} />}
+                  {width < 100 && <div className="flex-1 rounded-full bg-gray-200 dark:bg-gray-700" />}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
     </section>
   );

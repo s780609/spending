@@ -39,8 +39,8 @@ export function BookkeepingChartsPanel({
   categoryByMonth: MonthCategoryEntry[];
   trend: { month: string; total: number }[];
   month: string;
-  /** 檢視月份有設預算的分類：預算合計與已花費合計；沒設預算為 null */
-  budget: { budget: number; spent: number } | null;
+  /** 檢視月份各個有設預算的分類：預算與已花費；沒設預算為空陣列 */
+  budget: { category: string; budget: number; spent: number }[];
 }) {
   const [modal, setModal] = useState<{
     title: string;
@@ -95,14 +95,14 @@ export function BookkeepingChartsPanel({
             `月均 ${ntd(stats.monthlyAvg)}`,
           ],
         ]}
-        meter={
-          budget && budget.budget > 0
-            ? {
-                ratio: budget.spent / budget.budget,
-                label: `預算使用 ${((budget.spent / budget.budget) * 100).toFixed(1)}%（${ntd(budget.spent)} / ${ntd(budget.budget)}）`,
-              }
-            : undefined
-        }
+        meters={budget
+          .filter((b) => b.budget > 0)
+          .map((b) => ({
+            key: b.category,
+            label: b.category,
+            detail: `${Math.round(b.spent).toLocaleString("zh-TW")} / ${Math.round(b.budget).toLocaleString("zh-TW")}`,
+            ratio: b.spent / b.budget,
+          }))}
       />
 
       <section className={`mt-3 ${CARD}`}>
