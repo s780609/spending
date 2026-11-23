@@ -104,6 +104,10 @@ const CARD_RULES: { category: FamilyCategory; keywords: string[] }[] = [
     category: "娛樂",
     keywords: ["Ｘｐａｒｋ", "Xpark", "兒童新樂園", "小人國", "力行國際貿易"],
   },
+  // 使用者指定：沖繩旅遊（HILTON 飯店、琉球之牛燒肉）、盛豐行、化石先生 → 娛樂
+  { category: "娛樂", keywords: ["HILTON", "RYUKYUNOUSHI", "盛豐行", "化石先生"] },
+  // 使用者指定：明曜百貨 → 日用
+  { category: "日用", keywords: ["明曜百貨"] },
   // 使用者指定：萊爾富、85°C（卡單為全形「８５˚Ｃ」）、八方雲集、WU GU QU GONG → 飲食
   {
     category: "飲食",
