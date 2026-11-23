@@ -17,7 +17,7 @@ import { payableStatus, type PayableStatus } from "@/lib/payables";
 export const dynamic = "force-dynamic";
 
 const INPUT_CLS =
-  "rounded-lg px-3 py-2 text-base ring-1 ring-inset ring-gray-950/10 dark:ring-white/10 focus:outline-none focus:ring-2 focus:ring-gray-950 dark:focus:ring-white sm:text-sm";
+  "rounded-lg px-3 py-2 text-base ring-1 ring-inset ring-gray-950/10 dark:ring-white/10 focus:outline-none focus:ring-2 focus:ring-gray-950 dark:focus:ring-emerald-400 sm:text-sm";
 
 const STATUS_LABEL: Record<PayableStatus, { text: string; cls: string }> = {
   overdue: {
@@ -101,7 +101,7 @@ export default async function PayablesPage() {
           placeholder="備註（選填，如：繳費單號）"
           className={`${INPUT_CLS} col-span-2`}
         />
-        <SubmitButton className="col-span-2 rounded-full bg-gray-950 dark:bg-white px-4 py-2.5 text-base font-medium text-white dark:text-gray-950 hover:bg-gray-800 dark:hover:bg-gray-100 dark:hover:text-gray-900 sm:py-2 sm:text-sm">
+        <SubmitButton className="col-span-2 rounded-full bg-gray-950 dark:bg-emerald-400 px-4 py-2.5 text-base font-medium text-white dark:text-gray-950 hover:bg-gray-800 dark:hover:bg-emerald-300 dark:hover:text-gray-950 sm:py-2 sm:text-sm">
           新增
         </SubmitButton>
       </form>
@@ -156,7 +156,7 @@ export default async function PayablesPage() {
                             aria-label="繳費日"
                             className={`${INPUT_CLS} py-1`}
                           />
-                          <SubmitButton className="rounded-full bg-gray-950 dark:bg-white px-3 py-1.5 text-sm font-medium text-white dark:text-gray-950 hover:bg-gray-800 dark:hover:bg-gray-100 sm:py-1 sm:text-xs">
+                          <SubmitButton className="rounded-full bg-gray-950 dark:bg-emerald-400 px-3 py-1.5 text-sm font-medium text-white dark:text-gray-950 hover:bg-gray-800 dark:hover:bg-emerald-300 sm:py-1 sm:text-xs">
                             已繳
                           </SubmitButton>
                         </form>
