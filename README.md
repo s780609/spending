@@ -13,6 +13,7 @@
 
 - 密碼登入保護（單一密碼，環境變數設定）：
   - session 存在 DB（`auth_sessions`），30 天到期、登出即撤銷
+  - 登入用的 `auth_sessions`、`login_attempts` 若不存在會在第一次使用時自動建立（`src/lib/auth-tables.ts`），不必為此手動 `db:push`
   - 同一 IP 15 分鐘內失敗 5 次（全站 30 次）暫時鎖定登入
   - 每個 Server Action 都會自行驗證登入，不只靠 `proxy.ts`
   - CSP 採每次請求不同的 nonce（`src/proxy.ts`、`src/lib/csp.ts`），script 不允許 `unsafe-inline`，所有頁面因此皆為動態渲染
@@ -60,7 +61,7 @@ npm run test
    - `APP_PASSWORD`：登入密碼
    - `AUTH_SECRET`：隨機長字串（至少 16 字元，可用 `openssl rand -base64 32` 產生）
    - `CRON_SECRET`：隨機長字串（Vercel Cron 呼叫 `/api/snapshot` 的驗證用）
-4. 本機對正式 DB 執行 `npm run db:push`（schema 有變更時都要，例如新增的 `auth_sessions`、`login_attempts`）。
+4. schema 有變更時，本機對正式 DB 執行 `npm run db:push`（登入用的 `auth_sessions`、`login_attempts` 例外，會自動建立）。
 5. Deploy。每日淨資產快照排程在 `vercel.json`（15:00 UTC＝台北 23:00）。
 
 > 也可以在 Vercel 的 Storage 分頁直接整合 Neon，會自動注入 `DATABASE_URL`。
