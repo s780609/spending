@@ -15,7 +15,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
-import { cookies } from "next/headers";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getDb } from "@/db";
 import {
@@ -35,7 +35,13 @@ import { shiftMonth } from "@/lib/dates";
 import { isMaintenanceItem, MAINTENANCE_ITEMS } from "@/lib/maintenance";
 import { getBikeSettings } from "@/lib/maintenance-query";
 import { autoCategory } from "@/lib/auto-category";
-import { AUTH_COOKIE, authToken } from "@/lib/auth";
+import {
+  clientIp,
+  getAuthConfig,
+  isLoginLocked,
+  MIN_SECRET_LENGTH,
+  safeEqual,
+} from "@/lib/auth";
 import { DEFAULT_CATEGORY, isCategory } from "@/lib/categories";
 import { todayTaipei } from "@/lib/dates";
 import {
@@ -52,39 +58,51 @@ import {
 } from "@/lib/parse-taishin";
 import { extractPdfItems } from "@/lib/pdf-text";
 import {
+  clearLoginFailures,
+  countRecentLoginFailures,
+  createSession,
+  destroySession,
+  recordLoginFailure,
+  requireAuth,
+} from "@/lib/session";
+import {
   INTERVAL_MONTHS,
   initialLastGenerated,
   type RecurringFrequency,
 } from "@/lib/recurring";
 
 export async function login(formData: FormData) {
+  const config = getAuthConfig();
+  if (!config) {
+    console.error(
+      `[login] APP_PASSWORD 未設定或 AUTH_SECRET 少於 ${MIN_SECRET_LENGTH} 字元，拒絕所有登入`,
+    );
+    redirect("/login?error=config");
+  }
+
+  const ip = clientIp(await headers());
+  if (isLoginLocked(await countRecentLoginFailures(ip))) {
+    redirect("/login?error=locked");
+  }
+
   const password = formData.get("password");
-  if (
-    typeof password !== "string" ||
-    !process.env.APP_PASSWORD ||
-    password !== process.env.APP_PASSWORD
-  ) {
+  if (typeof password !== "string" || !safeEqual(password, config.password)) {
+    await recordLoginFailure(ip);
     redirect("/login?error=1");
   }
 
-  const cookieStore = await cookies();
-  cookieStore.set(AUTH_COOKIE, await authToken(), {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    maxAge: 60 * 60 * 24 * 30,
-    path: "/",
-  });
+  await clearLoginFailures(ip);
+  await createSession();
   redirect("/");
 }
 
 export async function logout() {
-  const cookieStore = await cookies();
-  cookieStore.delete(AUTH_COOKIE);
+  await destroySession();
   redirect("/login");
 }
 
 export async function addExpense(formData: FormData) {
+  await requireAuth();
   const date = String(formData.get("date") ?? "");
   const vendor = String(formData.get("vendor") ?? "").trim();
   const amount = Number(formData.get("amount"));
@@ -106,11 +124,13 @@ export async function addExpense(formData: FormData) {
 }
 
 export async function deleteExpense(id: number) {
+  await requireAuth();
   await getDb().delete(expenses).where(eq(expenses.id, id));
   revalidatePath("/expenses");
 }
 
 export async function updateExpenseCategory(id: number, category: string) {
+  await requireAuth();
   if (!isCategory(category)) {
     return;
   }
@@ -119,6 +139,7 @@ export async function updateExpenseCategory(id: number, category: string) {
 }
 
 export async function addRecurring(formData: FormData) {
+  await requireAuth();
   const frequencyRaw = String(formData.get("frequency") ?? "monthly");
   const frequency: RecurringFrequency =
     frequencyRaw === "yearly" || frequencyRaw === "interval"
@@ -182,6 +203,7 @@ export async function addRecurring(formData: FormData) {
 }
 
 export async function deleteRecurring(id: number) {
+  await requireAuth();
   await getDb()
     .delete(recurringExpenses)
     .where(eq(recurringExpenses.id, id));
@@ -189,6 +211,7 @@ export async function deleteRecurring(id: number) {
 }
 
 export async function addPayable(formData: FormData) {
+  await requireAuth();
   const name = String(formData.get("name") ?? "").trim();
   const amount = Number(formData.get("amount"));
   const dueDate = String(formData.get("dueDate") ?? "");
@@ -214,6 +237,7 @@ export async function addPayable(formData: FormData) {
 
 /** 刪除待繳款項；已繳時產生的支出保留在記帳中 */
 export async function deletePayable(id: number) {
+  await requireAuth();
   await getDb().delete(payables).where(eq(payables.id, id));
   revalidatePath("/expenses/payables");
   revalidatePath("/expenses");
@@ -221,6 +245,7 @@ export async function deletePayable(id: number) {
 
 /** 標記已繳：以繳費日產生一筆記帳支出（現金繳，算記帳頁支出） */
 export async function markPayablePaid(formData: FormData) {
+  await requireAuth();
   const id = Number(formData.get("id"));
   const paidOn = String(formData.get("paidOn") ?? "");
   if (!Number.isInteger(id) || !/^\d{4}-\d{2}-\d{2}$/.test(paidOn)) {
@@ -252,6 +277,7 @@ export async function markPayablePaid(formData: FormData) {
 
 /** 取消已繳：刪掉當初產生的支出，回到未繳 */
 export async function undoPayablePaid(id: number) {
+  await requireAuth();
   const db = getDb();
   const [payable] = await db.select().from(payables).where(eq(payables.id, id));
   if (!payable) {
@@ -269,6 +295,7 @@ export async function undoPayablePaid(id: number) {
 }
 
 export async function addBudget(formData: FormData) {
+  await requireAuth();
   const categoryRaw = String(formData.get("category") ?? "");
   const amount = Number(formData.get("amount"));
 
@@ -289,6 +316,7 @@ export async function addBudget(formData: FormData) {
 }
 
 export async function deleteBudget(id: number) {
+  await requireAuth();
   await getDb().delete(budgets).where(eq(budgets.id, id));
   revalidatePath("/expenses/budget");
   revalidatePath("/expenses");
@@ -317,6 +345,7 @@ async function setBikeMileage(mileage: number, updatedOn: string) {
  * 填的里程比目前里程大時順便更新目前里程。有填花費時可一併記一筆交通支出。
  */
 export async function addMaintenanceRecord(formData: FormData) {
+  await requireAuth();
   const itemKeys = [
     ...new Set(formData.getAll("itemKey").map(String).filter(isMaintenanceItem)),
   ];
@@ -377,6 +406,7 @@ export async function addMaintenanceRecord(formData: FormData) {
 
 /** 刪除保養紀錄；若當初一併建立了記帳支出，連同支出一起刪 */
 export async function deleteMaintenanceRecord(id: number) {
+  await requireAuth();
   const db = getDb();
   const [row] = await db
     .delete(maintenanceRecords)
@@ -391,6 +421,7 @@ export async function deleteMaintenanceRecord(id: number) {
 
 /** 只更新目前里程（主卡快速更新） */
 export async function updateBikeMileage(formData: FormData) {
+  await requireAuth();
   const mileage = optionalNumber(formData.get("currentMileage"));
   if (mileage === null || mileage < 0) {
     return;
@@ -402,6 +433,7 @@ export async function updateBikeMileage(formData: FormData) {
 
 /** 機車設定：起算日（出廠年月） */
 export async function saveBikeSettings(formData: FormData) {
+  await requireAuth();
   const startMonthRaw = String(formData.get("startMonth") ?? "");
   const startDate = /^\d{4}-\d{2}$/.test(startMonthRaw)
     ? `${startMonthRaw}-01`
@@ -418,6 +450,7 @@ export async function saveBikeSettings(formData: FormData) {
 }
 
 export async function addHolding(formData: FormData) {
+  await requireAuth();
   const market = String(formData.get("market") ?? "");
   const broker = String(formData.get("broker") ?? "").trim();
   const symbol = String(formData.get("symbol") ?? "").trim().toUpperCase();
@@ -447,6 +480,7 @@ export async function addHolding(formData: FormData) {
 }
 
 export async function updateHoldingShares(id: number, shares: number) {
+  await requireAuth();
   if (!Number.isFinite(shares) || shares <= 0) {
     return;
   }
@@ -458,11 +492,13 @@ export async function updateHoldingShares(id: number, shares: number) {
 }
 
 export async function deleteHolding(id: number) {
+  await requireAuth();
   await getDb().delete(holdings).where(eq(holdings.id, id));
   revalidatePath("/assets");
 }
 
 export async function addLoan(formData: FormData) {
+  await requireAuth();
   const name = String(formData.get("name") ?? "").trim();
   const type = String(formData.get("type") ?? "");
   const principal = Number(formData.get("principal"));
@@ -516,12 +552,14 @@ export async function addLoan(formData: FormData) {
 }
 
 export async function deleteLoan(id: number) {
+  await requireAuth();
   await getDb().delete(loans).where(eq(loans.id, id));
   revalidatePath("/assets");
 }
 
 /** 質押已申請展期：展期次數 +1，期限即往後一期 */
 export async function extendPledge(id: number) {
+  await requireAuth();
   await getDb()
     .update(loans)
     .set({ extensionCount: sql`${loans.extensionCount} + 1` })
@@ -531,6 +569,7 @@ export async function extendPledge(id: number) {
 
 /** 質押展期次數 −1（誤按時回復，不會小於 0） */
 export async function undoExtendPledge(id: number) {
+  await requireAuth();
   await getDb()
     .update(loans)
     .set({ extensionCount: sql`GREATEST(${loans.extensionCount} - 1, 0)` })
@@ -554,6 +593,7 @@ export async function getFamilySpendingDetail(params: {
   startMonth?: string;
   endMonth: string;
 }): Promise<FamilyDetailRow[]> {
+  await requireAuth();
   if (!/^\d{4}-\d{2}$/.test(params.endMonth)) {
     return [];
   }
@@ -652,6 +692,7 @@ export async function getExpenseDetail(params: {
   startMonth?: string;
   endMonth: string;
 }): Promise<ExpenseDetailRow[]> {
+  await requireAuth();
   if (!/^\d{4}-\d{2}$/.test(params.endMonth)) {
     return [];
   }
@@ -698,6 +739,7 @@ export async function importFamilyPdf(
   _prev: FamilyImportState,
   formData: FormData,
 ): Promise<FamilyImportState> {
+  await requireAuth();
   const file = formData.get("file");
   const password = String(formData.get("password") ?? "").trim();
   if (!(file instanceof File) || file.size === 0) {
@@ -754,6 +796,7 @@ export async function updateFamilyTransactionCategory(
   id: number,
   category: string,
 ) {
+  await requireAuth();
   if (!isFamilyCategory(category)) {
     return;
   }
@@ -765,6 +808,7 @@ export async function updateFamilyTransactionCategory(
 }
 
 export async function updateFamilyCardCategory(id: number, category: string) {
+  await requireAuth();
   if (!isFamilyCategory(category)) {
     return;
   }
@@ -787,6 +831,7 @@ export async function importCsv(
   _prev: ImportState,
   formData: FormData,
 ): Promise<ImportState> {
+  await requireAuth();
   const file = formData.get("file");
   if (!(file instanceof File) || file.size === 0) {
     return { message: "請先選擇 CSV 檔案" };

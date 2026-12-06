@@ -1,15 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { safeEqual } from "@/lib/auth";
 import { recordDailySnapshot } from "@/lib/balance-sheet";
 
 export const dynamic = "force-dynamic";
 
 /** Vercel Cron 每日呼叫，寫入當日淨資產快照 */
 export async function GET(request: NextRequest) {
-  const auth = request.headers.get("authorization");
-  if (
-    !process.env.CRON_SECRET ||
-    auth !== `Bearer ${process.env.CRON_SECRET}`
-  ) {
+  const auth = request.headers.get("authorization") ?? "";
+  const secret = process.env.CRON_SECRET;
+  if (!secret || !safeEqual(auth, `Bearer ${secret}`)) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 

@@ -1,6 +1,7 @@
 import { relations } from "drizzle-orm";
 import {
   date,
+  index,
   integer,
   numeric,
   pgTable,
@@ -226,6 +227,30 @@ export const payables = pgTable("payables", {
   expenseId: integer("expense_id"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
+
+/** 登入 session：cookie 放隨機 token，這裡只存其 HMAC；登出即刪列，可真正撤銷 */
+export const authSessions = pgTable("auth_sessions", {
+  /** hashSessionToken(token) 的 hex 字串 */
+  tokenHash: text("token_hash").primaryKey(),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  /** 伺服器端強制的到期時間 */
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+/** 登入失敗紀錄，用於限制暴力破解（成功登入會清掉該 IP 的紀錄） */
+export const loginAttempts = pgTable(
+  "login_attempts",
+  {
+    id: serial("id").primaryKey(),
+    ip: text("ip").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [index("login_attempts_created_at_idx").on(table.createdAt)],
+);
 
 export const expensesRelations = relations(expenses, ({ many }) => ({
   items: many(expenseItems),

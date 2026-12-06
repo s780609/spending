@@ -11,7 +11,11 @@
 
 ## 功能
 
-- 密碼登入保護（單一密碼，環境變數設定）
+- 密碼登入保護（單一密碼，環境變數設定）：
+  - session 存在 DB（`auth_sessions`），30 天到期、登出即撤銷
+  - 同一 IP 15 分鐘內失敗 5 次（全站 30 次）暫時鎖定登入
+  - 每個 Server Action 都會自行驗證登入，不只靠 `proxy.ts`
+  - CSP、X-Frame-Options、HSTS 等安全標頭設定在 `next.config.ts`
 - 按月檢視支出列表、月總額、分類統計與過濾、圓餅圖／趨勢圖
 - 手動新增支出（日期 / 店家 / 金額 / 分類）、刪除、調整分類
 - 匯入電子發票 CSV（`|` 分隔、UTF-8）：
@@ -53,9 +57,10 @@ npm run test
 3. 在 **Environment Variables** 設定：
    - `DATABASE_URL`：Neon 連線字串
    - `APP_PASSWORD`：登入密碼
-   - `AUTH_SECRET`：隨機長字串
+   - `AUTH_SECRET`：隨機長字串（至少 16 字元，可用 `openssl rand -base64 32` 產生）
    - `CRON_SECRET`：隨機長字串（Vercel Cron 呼叫 `/api/snapshot` 的驗證用）
-4. Deploy。每日淨資產快照排程在 `vercel.json`（15:00 UTC＝台北 23:00）。
+4. 本機對正式 DB 執行 `npm run db:push`（schema 有變更時都要，例如新增的 `auth_sessions`、`login_attempts`）。
+5. Deploy。每日淨資產快照排程在 `vercel.json`（15:00 UTC＝台北 23:00）。
 
 > 也可以在 Vercel 的 Storage 分頁直接整合 Neon，會自動注入 `DATABASE_URL`。
 

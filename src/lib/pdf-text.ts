@@ -14,7 +14,14 @@ export async function extractPdfItems(
   }
   // pdfjs 較重且依賴新版 Node API，動態載入避免拖垮其他頁面的模組初始化
   const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const doc = await getDocument({ data, password }).promise;
+  // 帳單 PDF 屬外部檔案：只取文字，不載入字型、不處理 XFA 表單，縮小惡意 PDF 的攻擊面
+  const doc = await getDocument({
+    data,
+    password,
+    disableFontFace: true,
+    useSystemFonts: false,
+    enableXfa: false,
+  }).promise;
   const pages: PdfItem[][] = [];
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
     const page = await doc.getPage(pageNum);

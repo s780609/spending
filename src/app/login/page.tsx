@@ -1,6 +1,13 @@
 import { login } from "@/app/actions";
 import { PasswordInput } from "@/app/password-input";
 import { SubmitButton } from "@/app/submit-button";
+import { LOGIN_WINDOW_MINUTES } from "@/lib/auth";
+
+const LOGIN_ERRORS: Record<string, string> = {
+  "1": "密碼錯誤，請再試一次",
+  locked: `登入失敗次數過多，請 ${LOGIN_WINDOW_MINUTES} 分鐘後再試`,
+  config: "伺服器登入設定不完整（APP_PASSWORD / AUTH_SECRET），請聯絡管理者",
+};
 
 export default async function LoginPage({
   searchParams,
@@ -25,7 +32,9 @@ export default async function LoginPage({
         </h1>
         <PasswordInput />
         {error && (
-          <p className="mt-2 text-sm text-red-600">密碼錯誤，請再試一次</p>
+          <p className="mt-2 text-sm text-red-600">
+            {LOGIN_ERRORS[error] ?? LOGIN_ERRORS["1"]}
+          </p>
         )}
         <SubmitButton
           pendingLabel="登入中…"
