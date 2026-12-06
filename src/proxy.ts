@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { SESSION_COOKIE } from "@/lib/auth";
+import { buildCsp, generateNonce } from "@/lib/csp";
 import { verifySessionToken } from "@/lib/session";
 
 /**
@@ -20,14 +21,24 @@ const PUBLIC_PATHS = new Set([
 ]);
 
 export default async function proxy(request: NextRequest) {
-  if (PUBLIC_PATHS.has(request.nextUrl.pathname)) {
-    return NextResponse.next();
+  const nonce = generateNonce();
+  const csp = buildCsp(nonce, process.env.NODE_ENV === "development");
+
+  let response: NextResponse;
+  if (
+    PUBLIC_PATHS.has(request.nextUrl.pathname) ||
+    (await verifySessionToken(request.cookies.get(SESSION_COOKIE)?.value))
+  ) {
+    // Next 渲染時從 request 的 CSP header 取出 nonce，自動套到 script 上
+    const requestHeaders = new Headers(request.headers);
+    requestHeaders.set("x-nonce", nonce);
+    requestHeaders.set("Content-Security-Policy", csp);
+    response = NextResponse.next({ request: { headers: requestHeaders } });
+  } else {
+    response = NextResponse.redirect(new URL("/login", request.url));
   }
-  const token = request.cookies.get(SESSION_COOKIE)?.value;
-  if (!(await verifySessionToken(token))) {
-    return NextResponse.redirect(new URL("/login", request.url));
-  }
-  return NextResponse.next();
+  response.headers.set("Content-Security-Policy", csp);
+  return response;
 }
 
 export const config = {

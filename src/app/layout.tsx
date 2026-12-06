@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { connection } from "next/server";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -24,11 +25,13 @@ export const viewport: Viewport = {
   themeColor: "#030712",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // CSP 採用每次請求不同的 nonce，所有頁面（含 404）都必須動態渲染才能把 nonce 加到 script 上
+  await connection();
   return (
     <html
       lang="zh-Hant"

@@ -1,27 +1,7 @@
 import type { NextConfig } from "next";
 
-const isDev = process.env.NODE_ENV === "development";
-
-/**
- * CSP：只允許同源資源。Next 的 hydration 需要 inline script，未改用 nonce 前保留
- * 'unsafe-inline'；開發模式 React 需要 eval 還原錯誤堆疊，所以只在 dev 加 'unsafe-eval'。
- */
-const contentSecurityPolicy = [
-  "default-src 'self'",
-  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' blob: data:",
-  "font-src 'self' data:",
-  "connect-src 'self'",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-  ...(isDev ? [] : ["upgrade-insecure-requests"]),
-].join("; ");
-
+/** Content-Security-Policy 需要每個請求不同的 nonce，改由 src/proxy.ts 設定 */
 const securityHeaders = [
-  { key: "Content-Security-Policy", value: contentSecurityPolicy },
   // 舊瀏覽器的防點擊劫持（新瀏覽器看 CSP frame-ancestors）
   { key: "X-Frame-Options", value: "DENY" },
   { key: "X-Content-Type-Options", value: "nosniff" },

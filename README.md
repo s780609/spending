@@ -15,7 +15,8 @@
   - session 存在 DB（`auth_sessions`），30 天到期、登出即撤銷
   - 同一 IP 15 分鐘內失敗 5 次（全站 30 次）暫時鎖定登入
   - 每個 Server Action 都會自行驗證登入，不只靠 `proxy.ts`
-  - CSP、X-Frame-Options、HSTS 等安全標頭設定在 `next.config.ts`
+  - CSP 採每次請求不同的 nonce（`src/proxy.ts`、`src/lib/csp.ts`），script 不允許 `unsafe-inline`，所有頁面因此皆為動態渲染
+  - X-Frame-Options、HSTS 等其餘安全標頭設定在 `next.config.ts`
 - 按月檢視支出列表、月總額、分類統計與過濾、圓餅圖／趨勢圖
 - 手動新增支出（日期 / 店家 / 金額 / 分類）、刪除、調整分類
 - 匯入電子發票 CSV（`|` 分隔、UTF-8）：
