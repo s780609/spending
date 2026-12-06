@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { getDb } from "@/db";
 import { authSessions, loginAttempts } from "@/db/schema";
+import { AUTH_TABLES_DDL, createAuthTableGuard } from "@/lib/auth-tables";
 import {
   generateSessionToken,
   getAuthConfig,
@@ -13,6 +14,15 @@ import {
   SESSION_MAX_AGE_SECONDS,
 } from "@/lib/auth";
 
+/** 登入相關查詢都包在這裡：資料表不存在時自動建立後重試（免手動 db:push） */
+const withAuthTables = createAuthTableGuard(async () => {
+  console.warn("[auth] 找不到登入資料表，自動建立 auth_sessions / login_attempts");
+  const db = getDb();
+  for (const statement of AUTH_TABLES_DDL) {
+    await db.execute(sql.raw(statement));
+  }
+});
+
 /** 驗證 cookie 裡的 session token：格式正確、DB 有對應列且未過期 */
 export async function verifySessionToken(
   token: string | undefined,
@@ -21,16 +31,18 @@ export async function verifySessionToken(
   if (!config || !isWellFormedToken(token)) {
     return false;
   }
-  const [row] = await getDb()
-    .select({ tokenHash: authSessions.tokenHash })
-    .from(authSessions)
-    .where(
-      and(
-        eq(authSessions.tokenHash, hashSessionToken(token, config)),
-        gt(authSessions.expiresAt, sql`now()`),
-      ),
-    )
-    .limit(1);
+  const [row] = await withAuthTables(() =>
+    getDb()
+      .select({ tokenHash: authSessions.tokenHash })
+      .from(authSessions)
+      .where(
+        and(
+          eq(authSessions.tokenHash, hashSessionToken(token, config)),
+          gt(authSessions.expiresAt, sql`now()`),
+        ),
+      )
+      .limit(1),
+  );
   return row !== undefined;
 }
 
@@ -52,11 +64,15 @@ export async function createSession(): Promise<void> {
     throw new Error("登入設定不完整");
   }
   const token = generateSessionToken();
-  const db = getDb();
-  await db.delete(authSessions).where(lt(authSessions.expiresAt, sql`now()`));
-  await db.insert(authSessions).values({
-    tokenHash: hashSessionToken(token, config),
-    expiresAt: new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000),
+  await withAuthTables(async () => {
+    const db = getDb();
+    await db
+      .delete(authSessions)
+      .where(lt(authSessions.expiresAt, sql`now()`));
+    await db.insert(authSessions).values({
+      tokenHash: hashSessionToken(token, config),
+      expiresAt: new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000),
+    });
   });
 
   const cookieStore = await cookies();
@@ -75,9 +91,11 @@ export async function destroySession(): Promise<void> {
   const token = cookieStore.get(SESSION_COOKIE)?.value;
   const config = getAuthConfig();
   if (config && isWellFormedToken(token)) {
-    await getDb()
-      .delete(authSessions)
-      .where(eq(authSessions.tokenHash, hashSessionToken(token, config)));
+    await withAuthTables(() =>
+      getDb()
+        .delete(authSessions)
+        .where(eq(authSessions.tokenHash, hashSessionToken(token, config))),
+    );
   }
   cookieStore.delete(SESSION_COOKIE);
 }
@@ -88,28 +106,34 @@ const windowStart = sql`now() - make_interval(mins => ${LOGIN_WINDOW_MINUTES})`;
 export async function countRecentLoginFailures(
   ip: string,
 ): Promise<{ ip: number; global: number }> {
-  const [row] = await getDb()
-    .select({
-      ip: sql<number>`count(*) filter (where ${loginAttempts.ip} = ${ip})`.mapWith(
-        Number,
-      ),
-      global: sql<number>`count(*)`.mapWith(Number),
-    })
-    .from(loginAttempts)
-    .where(gt(loginAttempts.createdAt, windowStart));
+  const [row] = await withAuthTables(() =>
+    getDb()
+      .select({
+        ip: sql<number>`count(*) filter (where ${loginAttempts.ip} = ${ip})`.mapWith(
+          Number,
+        ),
+        global: sql<number>`count(*)`.mapWith(Number),
+      })
+      .from(loginAttempts)
+      .where(gt(loginAttempts.createdAt, windowStart)),
+  );
   return { ip: row?.ip ?? 0, global: row?.global ?? 0 };
 }
 
 /** 記錄一次登入失敗，並清掉一天前的舊紀錄 */
 export async function recordLoginFailure(ip: string): Promise<void> {
-  const db = getDb();
-  await db.insert(loginAttempts).values({ ip });
-  await db
-    .delete(loginAttempts)
-    .where(lt(loginAttempts.createdAt, sql`now() - interval '1 day'`));
+  await withAuthTables(async () => {
+    const db = getDb();
+    await db.insert(loginAttempts).values({ ip });
+    await db
+      .delete(loginAttempts)
+      .where(lt(loginAttempts.createdAt, sql`now() - interval '1 day'`));
+  });
 }
 
 /** 登入成功：清掉此 IP 的失敗紀錄 */
 export async function clearLoginFailures(ip: string): Promise<void> {
-  await getDb().delete(loginAttempts).where(eq(loginAttempts.ip, ip));
+  await withAuthTables(() =>
+    getDb().delete(loginAttempts).where(eq(loginAttempts.ip, ip)),
+  );
 }

@@ -20,6 +20,16 @@ const PUBLIC_PATHS = new Set([
   "/manifest.webmanifest",
 ]);
 
+/** 驗證失敗或 DB 出錯都視為未登入（導回登入頁），不讓整站變成 500 */
+async function isAuthenticated(request: NextRequest): Promise<boolean> {
+  try {
+    return await verifySessionToken(request.cookies.get(SESSION_COOKIE)?.value);
+  } catch (error) {
+    console.error("[proxy] session 驗證失敗，視為未登入：", error);
+    return false;
+  }
+}
+
 export default async function proxy(request: NextRequest) {
   const nonce = generateNonce();
   const csp = buildCsp(nonce, process.env.NODE_ENV === "development");
@@ -27,7 +37,7 @@ export default async function proxy(request: NextRequest) {
   let response: NextResponse;
   if (
     PUBLIC_PATHS.has(request.nextUrl.pathname) ||
-    (await verifySessionToken(request.cookies.get(SESSION_COOKIE)?.value))
+    (await isAuthenticated(request))
   ) {
     // Next 渲染時從 request 的 CSP header 取出 nonce，自動套到 script 上
     const requestHeaders = new Headers(request.headers);
