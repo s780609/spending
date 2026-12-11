@@ -26,6 +26,18 @@ describe("monthStats 本月／上月／年累計", () => {
   it("本月沒資料時 current 為 0", () => {
     expect(monthStats(totals, "2026-03").current).toBe(0);
   });
+
+  it("年累計與月均排除未完成的月份，本月與變化仍照實際", () => {
+    expect(
+      monthStats(totals, "2026-02", (m) => m < "2026-02"),
+    ).toEqual({
+      current: 300,
+      change: 0.5,
+      year: "2026",
+      yearTotal: 200,
+      monthlyAvg: 200,
+    });
+  });
 });
 
 describe("monthlyTotals / lastMonths", () => {

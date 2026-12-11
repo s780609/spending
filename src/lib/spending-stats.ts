@@ -16,12 +16,16 @@ export function pct(value: number): string {
 export function monthStats(
   totals: { month: string; total: number }[],
   month: string,
+  /** 年累計與月均只算此判斷為 true 的月份（排除尚未結束或尚未匯入完整的月份） */
+  isComplete: (month: string) => boolean = () => true,
 ) {
   const byMonth = new Map(totals.map((t) => [t.month, t.total]));
   const current = byMonth.get(month) ?? 0;
   const prev = byMonth.get(shiftMonth(month, -1));
   const year = month.slice(0, 4);
-  const yearEntries = totals.filter((t) => t.month.startsWith(`${year}-`));
+  const yearEntries = totals.filter(
+    (t) => t.month.startsWith(`${year}-`) && isComplete(t.month),
+  );
   const yearTotal = yearEntries.reduce((s, t) => s + t.total, 0);
   return {
     current,

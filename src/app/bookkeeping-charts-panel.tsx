@@ -40,7 +40,7 @@ export function BookkeepingChartsPanel({
   categoryByMonth: MonthCategoryEntry[];
   trend: { month: string; total: number }[];
   month: string;
-  /** 今天所在月份 YYYY-MM；走勢圖只畫此月以前（當月尚未結束，數字偏低） */
+  /** 今天所在月份 YYYY-MM；走勢圖、年累計與月均只算此月以前（當月尚未結束，數字偏低） */
   currentMonth: string;
   /** 檢視月份各個有設預算的分類：預算與已花費；沒設預算為空陣列 */
   budget: { category: string; budget: number; spent: number }[];
@@ -63,7 +63,8 @@ export function BookkeepingChartsPanel({
 
   const total = modal?.rows.reduce((s, r) => s + r.amount, 0) ?? 0;
 
-  const stats = monthStats(trend, month);
+  const isComplete = (m: string) => m < currentMonth;
+  const stats = monthStats(trend, month, isComplete);
   const years = [...new Set([...trend.map((entry) => entry.month.slice(0, 4)), stats.year])]
     .sort()
     .reverse();
@@ -111,7 +112,7 @@ export function BookkeepingChartsPanel({
       <section className={`mt-3 ${CARD}`}>
         <h2 className="text-sm font-medium text-gray-950 dark:text-gray-50">每月支出走勢</h2>
         <MonthlyTrend
-          data={trend.filter((entry) => entry.month < currentMonth)}
+          data={trend.filter((entry) => isComplete(entry.month))}
           onPointClick={(label) => {
             const isYear = /^\d{4}$/.test(label);
             openDetail(`${label} 全部支出`, {
