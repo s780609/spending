@@ -39,12 +39,15 @@ export function FamilyChartsPanel({
   bank,
   card,
   month,
+  completeMonths,
   balance,
   cardNewCharges,
 }: {
   bank: MonthCategoryEntry[];
   card: MonthCategoryEntry[];
   month: string;
+  /** 帳戶與信用卡帳單都已匯入的月份 YYYY-MM；走勢圖只畫這些月份 */
+  completeMonths: string[];
   /** 最新對帳單存款與其月份 */
   balance: { amount: number; month: string } | null;
   /** 檢視月份卡單「本期新增」 */
@@ -77,7 +80,9 @@ export function FamilyChartsPanel({
   const mergedCard = stats.current - mergedBank;
 
   const [trendSource, setTrendSource] = useState<FamilySource>("all");
-  const trend = monthlyTotals(familyEntriesBySource(bank, card, trendSource));
+  const trend = monthlyTotals(
+    familyEntriesBySource(bank, card, trendSource),
+  ).filter((entry) => completeMonths.includes(entry.month));
 
   const [scope, setScope] = useState<"month" | "year">("month");
   const [source, setSource] = useState<FamilySource>("all");

@@ -54,7 +54,7 @@ export default async function FamilyPage({
     ? (monthParam as string)
     : (latest?.month ?? todayTaipei().slice(0, 7));
 
-  const [bankTxs, [cardStatement], cardTxs] = await Promise.all([
+  const [bankTxs, [cardStatement], cardTxs, bankMonths, cardMonths] = await Promise.all([
     db
       .select()
       .from(familyTransactions)
@@ -82,7 +82,16 @@ export default async function FamilyPage({
         asc(familyCardTransactions.purchaseDate),
         asc(familyCardTransactions.id),
       ),
+    db.select({ month: familyStatements.month }).from(familyStatements),
+    db.select({ month: familyCardStatements.month }).from(familyCardStatements),
   ]);
+
+  // 走勢圖只畫帳戶與信用卡都已匯入的月份，避免尚未匯入的月份顯得偏低。
+  // 卡單依消費日歸月，而 M 月消費多半列在 M+1 月帳單，故需 M 月對帳單＋M+1 月卡單
+  const cardMonthSet = new Set(cardMonths.map((row) => row.month));
+  const completeMonths = bankMonths
+    .map((row) => row.month)
+    .filter((m) => cardMonthSet.has(shiftMonth(m, 1)));
 
   // 圖表用：每月 × 分類支出加總。
   // 帳戶＝帳戶實際流出（含卡費，僅排除內部轉帳）；信用卡＝卡單消費；
@@ -151,6 +160,7 @@ export default async function FamilyPage({
             bank={bankByMonthCat}
             card={cardByMonthCat}
             month={month}
+            completeMonths={completeMonths}
             balance={
               latest
                 ? { amount: Number(latest.totalBalance), month: latest.month }

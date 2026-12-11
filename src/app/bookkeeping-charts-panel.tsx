@@ -34,11 +34,14 @@ export function BookkeepingChartsPanel({
   categoryByMonth,
   trend,
   month,
+  currentMonth,
   budget,
 }: {
   categoryByMonth: MonthCategoryEntry[];
   trend: { month: string; total: number }[];
   month: string;
+  /** 今天所在月份 YYYY-MM；走勢圖只畫此月以前（當月尚未結束，數字偏低） */
+  currentMonth: string;
   /** 檢視月份各個有設預算的分類：預算與已花費；沒設預算為空陣列 */
   budget: { category: string; budget: number; spent: number }[];
 }) {
@@ -108,7 +111,7 @@ export function BookkeepingChartsPanel({
       <section className={`mt-3 ${CARD}`}>
         <h2 className="text-sm font-medium text-gray-950 dark:text-gray-50">每月支出走勢</h2>
         <MonthlyTrend
-          data={trend}
+          data={trend.filter((entry) => entry.month < currentMonth)}
           onPointClick={(label) => {
             const isYear = /^\d{4}$/.test(label);
             openDetail(`${label} 全部支出`, {

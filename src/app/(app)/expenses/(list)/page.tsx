@@ -140,6 +140,7 @@ export default async function Home({
             categoryByMonth={categoryByMonth}
             trend={trend}
             month={month}
+            currentMonth={today.slice(0, 7)}
             budget={budget}
           />
         )}
