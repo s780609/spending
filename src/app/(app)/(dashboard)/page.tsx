@@ -6,6 +6,7 @@ import { ChangeBadge, SpendingHero, Sparkline } from "@/app/spending-dashboard";
 import { getDb } from "@/db";
 import {
   expenses,
+  familyCardStatements,
   familyCardTransactions,
   familyStatements,
   familyTransactions,
@@ -13,8 +14,8 @@ import {
   networthSnapshots,
 } from "@/db/schema";
 import { getBudgetStatus } from "@/lib/budget-query";
-import { todayTaipei } from "@/lib/dates";
-import { familyEntriesBySource } from "@/lib/family-category";
+import { shiftMonth, todayTaipei } from "@/lib/dates";
+import { familyCompleteMonths, familyEntriesBySource } from "@/lib/family-category";
 import { generateRecurringExpenses } from "@/lib/generate-recurring";
 import { PLEDGE_ALERT_DAYS, pledgeExtensionDeadline } from "@/lib/loan-math";
 import { diffDays, MILEAGE_STALE_DAYS } from "@/lib/maintenance";
@@ -128,6 +129,8 @@ export default async function DashboardPage() {
     bankByMonthCat,
     cardByMonthCat,
     [latestStatement],
+    bankStatementMonths,
+    cardStatementMonths,
     snapshots,
     loanRows,
     budget,
@@ -167,6 +170,8 @@ export default async function DashboardPage() {
       .from(familyStatements)
       .orderBy(desc(familyStatements.month))
       .limit(1),
+    db.select({ month: familyStatements.month }).from(familyStatements),
+    db.select({ month: familyCardStatements.month }).from(familyCardStatements),
     db.select().from(networthSnapshots).orderBy(asc(networthSnapshots.date)),
     db.select().from(loans),
     getBudgetStatus(month),
@@ -187,13 +192,20 @@ export default async function DashboardPage() {
   const totalLiabilities = latest ? Number(latest.totalLiabilities) : 0;
 
   // ===== 記帳 =====
-  const expense = monthStats(expenseTrend, month);
+  // 當月尚未結束：年累計不算當月，迷你折線畫到上個月
+  const expense = monthStats(expenseTrend, month, (m) => m < month);
   const budgetTotal = budget.reduce((s, b) => s + b.budget, 0);
   const budgetSpent = budget.reduce((s, b) => s + b.spent, 0);
 
   // ===== 家庭 =====
   const familyTrend = monthlyTotals(familyEntriesBySource(bankByMonthCat, cardByMonthCat, "all"));
   const family = monthStats(familyTrend, month);
+  // 迷你折線畫到帳戶與卡單都已匯入的最後一個月，避免尾端尚未匯入的月份偏低
+  const familyComplete = familyCompleteMonths(
+    bankStatementMonths.map((row) => row.month),
+    cardStatementMonths.map((row) => row.month),
+  );
+  const familySparkEnd = familyComplete.at(-1) ?? shiftMonth(month, -1);
 
   // ===== 提醒 =====
   const mileageUpdatedOn = maintenance.settings.mileageUpdatedOn;
@@ -298,7 +310,7 @@ export default async function DashboardPage() {
             <ChangeBadge key="c" change={expense.change} />,
             `${expense.year} 年累計 ${ntd(expense.yearTotal)}`,
           ]}
-          spark={lastMonths(expenseTrend, month, SPARK_MONTHS)}
+          spark={lastMonths(expenseTrend, shiftMonth(month, -1), SPARK_MONTHS)}
         >
           {budgetTotal > 0 && (
             <MiniMeter
@@ -319,7 +331,7 @@ export default async function DashboardPage() {
               ? `存款 ${ntd(Number(latestStatement.totalBalance))}（${latestStatement.month}）`
               : "存款 —",
           ]}
-          spark={lastMonths(familyTrend, month, SPARK_MONTHS)}
+          spark={lastMonths(familyTrend, familySparkEnd, SPARK_MONTHS)}
         />
 
         <SummaryCard
@@ -336,7 +348,7 @@ export default async function DashboardPage() {
       </div>
 
       <p className="mt-3 text-xs text-gray-400 dark:text-gray-500">
-        家庭支出與家庭頁「合併」同口徑。資產數字取自最新每日快照；開「資產」頁會以即時股價重算並更新快照。迷你折線為近 {SPARK_MONTHS} 個月（資產為近 90 筆快照）。
+        家庭支出與家庭頁「合併」同口徑。資產數字取自最新每日快照；開「資產」頁會以即時股價重算並更新快照。迷你折線為近 {SPARK_MONTHS} 個完整月份（記帳不含當月、家庭只到帳戶與卡單都已匯入的月份；資產為近 90 筆快照）。記帳年累計不含當月。
       </p>
     </main>
   );

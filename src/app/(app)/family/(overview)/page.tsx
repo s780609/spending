@@ -28,7 +28,7 @@ import {
   familyTransactions,
 } from "@/db/schema";
 import { shiftMonth, todayTaipei } from "@/lib/dates";
-import { FAMILY_CATEGORIES } from "@/lib/family-category";
+import { FAMILY_CATEGORIES, familyCompleteMonths } from "@/lib/family-category";
 
 export const dynamic = "force-dynamic";
 
@@ -86,12 +86,11 @@ export default async function FamilyPage({
     db.select({ month: familyCardStatements.month }).from(familyCardStatements),
   ]);
 
-  // 走勢圖只畫帳戶與信用卡都已匯入的月份，避免尚未匯入的月份顯得偏低。
-  // 卡單依消費日歸月，而 M 月消費多半列在 M+1 月帳單，故需 M 月對帳單＋M+1 月卡單
-  const cardMonthSet = new Set(cardMonths.map((row) => row.month));
-  const completeMonths = bankMonths
-    .map((row) => row.month)
-    .filter((m) => cardMonthSet.has(shiftMonth(m, 1)));
+  // 走勢圖、年累計與月均只算帳戶與信用卡都已匯入的月份，避免尚未匯入的月份顯得偏低
+  const completeMonths = familyCompleteMonths(
+    bankMonths.map((row) => row.month),
+    cardMonths.map((row) => row.month),
+  );
 
   // 圖表用：每月 × 分類支出加總。
   // 帳戶＝帳戶實際流出（含卡費，僅排除內部轉帳）；信用卡＝卡單消費；

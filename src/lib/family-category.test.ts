@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { autoFamilyCategory, familyCardCategory } from "./family-category";
+import {
+  autoFamilyCategory,
+  familyCardCategory,
+  familyCompleteMonths,
+} from "./family-category";
 
 describe("autoFamilyCategory 家庭帳戶明細", () => {
   it("常見摘要與備註自動分類", () => {
@@ -75,5 +79,16 @@ describe("familyCardCategory 信用卡明細", () => {
     expect(familyCardCategory("連加＊連加＊兒童新樂園TAIPEI", 45)).toBe("娛樂");
     // 非連加開頭不套用
     expect(familyCardCategory("聚珍臺灣TAIPEI", 50)).toBe("未分類");
+  });
+});
+
+describe("familyCompleteMonths", () => {
+  it("需有 M 月對帳單與 M+1 月卡單才算完整，結果升冪", () => {
+    expect(
+      familyCompleteMonths(
+        ["2026-11", "2026-09", "2026-10", "2026-12"],
+        ["2026-10", "2026-11", "2026-12"],
+      ),
+    ).toEqual(["2026-09", "2026-10", "2026-11"]);
   });
 });

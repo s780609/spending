@@ -1,4 +1,5 @@
 import { autoCategory } from "./auto-category";
+import { shiftMonth } from "./dates";
 
 /** 家庭記帳專用分類，與個人記帳的 CATEGORIES 完全獨立 */
 export const FAMILY_CATEGORIES = [
@@ -56,6 +57,20 @@ export function familyEntriesBySource<T extends { category: string }>(
       (entry) => !MERGED_EXCLUDED_CARD_CATEGORIES.includes(entry.category),
     ),
   ];
+}
+
+/**
+ * 帳戶與信用卡帳單都已匯入的月份（升冪）。
+ * 卡單依消費日歸月，而 M 月消費多半列在 M+1 月帳單，故需 M 月對帳單＋M+1 月卡單
+ */
+export function familyCompleteMonths(
+  bankStatementMonths: readonly string[],
+  cardStatementMonths: readonly string[],
+): string[] {
+  const cardSet = new Set(cardStatementMonths);
+  return bankStatementMonths
+    .filter((month) => cardSet.has(shiftMonth(month, 1)))
+    .sort();
 }
 
 export function isFamilyCategory(value: string): value is FamilyCategory {
