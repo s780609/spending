@@ -356,6 +356,39 @@ describe("projectMonthlyDividends：已公告配息優先、沒公告才推估",
     ).toBe(true);
   });
 
+  it("不同來源公告同一筆時合併：金額取預告表、發放日取收益分配表", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "0050",
+          isEtf: true,
+          shares: 1000,
+          events: [
+            { exDate: "2026-01-22", amount: 1 },
+            { exDate: "2026-07-21", amount: 0.6 },
+          ],
+          announced: [
+            { exDate: "2027-01-21", amount: null, payDate: "2027-02-10" },
+            { exDate: "2027-01-21", amount: 1.2, payDate: null },
+          ],
+        }),
+      ],
+      "2026-12-12",
+      32,
+    );
+    const items = result
+      .flatMap((m) => m.items)
+      .filter((i) => i.exDate.startsWith("2027-01"));
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      perShare: 1.2,
+      amountEstimated: false,
+      payDate: "2027-02-10",
+      payDateConfirmed: true,
+      source: "announced",
+    });
+  });
+
   it("太舊的公告（紀錄應已涵蓋）不採用", () => {
     const result = projectMonthlyDividends(
       [

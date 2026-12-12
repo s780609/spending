@@ -162,11 +162,18 @@ export function splitAnnouncements(
     if (item.exDate < earliest) {
       continue;
     }
-    const duplicate = fresh.some(
+    // 不同來源公告同一筆（如證交所預告表＋ETF 收益分配表）：合併，補上缺的金額與發放日
+    const index = fresh.findIndex(
       (other) => daysBetween(other.exDate, item.exDate) <= SAME_EVENT_DAYS,
     );
-    if (!duplicate) {
-      fresh.push(item);
+    if (index < 0) {
+      fresh.push({ ...item });
+    } else {
+      fresh[index] = {
+        ...fresh[index],
+        amount: fresh[index].amount ?? item.amount,
+        payDate: fresh[index].payDate ?? item.payDate,
+      };
     }
   }
   fresh.sort((a, b) => a.exDate.localeCompare(b.exDate));

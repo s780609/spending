@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseNasdaqDividends,
   parseRocDate,
+  parseTwseEtfDividendList,
   parseTwseExDividendTable,
   parseUsDate,
 } from "./dividend-announcements";
@@ -122,5 +123,34 @@ describe("parseNasdaqDividends", () => {
     expect(parseNasdaqDividends({ data: null, status: { rCode: 400 } })).toEqual([]);
     expect(parseNasdaqDividends({ data: { dividends: null } })).toEqual([]);
     expect(parseNasdaqDividends("oops")).toBeNull();
+  });
+});
+
+describe("parseTwseEtfDividendList", () => {
+  const html = `
+    <table>
+      <thead><tr>
+        <th>證券代號</th><th>證券簡稱</th><th>除息交易日</th><th>收益分配基準日</th>
+        <th>收益分配發放日</th><th>收益分配金額<br>(每1受益權益單位)</th>
+        <th>收益分配金標準<br>(102年度起啟用)</th><th>公告年度</th>
+      </tr></thead>
+      <tbody>
+        <tr><td>0050</td><td>元大台灣50</td><td>115年07月21日</td><td>115年07月27日</td>
+          <td>115年08月10日</td><td>0.6</td><td><a href="#">詳細資料</a></td><td>115</td></tr>
+        <tr><td>0050</td><td>元大台灣50</td><td>115年01月22日</td><td>115年01月28日</td>
+          <td>115年02月11日</td><td>1.0</td><td>詳細資料</td><td>115</td></tr>
+      </tbody>
+    </table>`;
+
+  it("解析除息日、發放日與金額，依除息日排序", () => {
+    expect(parseTwseEtfDividendList(html, "0050")).toEqual([
+      { exDate: "2026-01-22", amount: 1, payDate: "2026-02-11" },
+      { exDate: "2026-07-21", amount: 0.6, payDate: "2026-08-10" },
+    ]);
+  });
+
+  it("代號不符的列略過；沒有表頭回 null", () => {
+    expect(parseTwseEtfDividendList(html, "006208")).toEqual([]);
+    expect(parseTwseEtfDividendList("<html>查無資料</html>", "0050")).toBeNull();
   });
 });
