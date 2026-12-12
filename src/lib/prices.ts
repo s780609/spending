@@ -1,5 +1,11 @@
 const YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/";
 
+/**
+ * Yahoo 請求逾時：Yahoo 偶爾會卡住不回，沒設逾時的話資產頁（與送出表單後的重新整理）
+ * 會一直等到函式時間上限，按鈕一直轉圈。逾時視同抓不到，改用資料庫快取的價格／匯率。
+ */
+const YAHOO_TIMEOUT_MS = 5000;
+
 async function fetchYahooPrice(symbol: string): Promise<number | null> {
   try {
     const res = await fetch(
@@ -7,6 +13,7 @@ async function fetchYahooPrice(symbol: string): Promise<number | null> {
       {
         headers: { "User-Agent": "Mozilla/5.0" },
         cache: "no-store",
+        signal: AbortSignal.timeout(YAHOO_TIMEOUT_MS),
       },
     );
     if (!res.ok) {
@@ -68,6 +75,7 @@ async function fetchYahooDividends(
       {
         headers: { "User-Agent": "Mozilla/5.0" },
         cache: "no-store",
+        signal: AbortSignal.timeout(YAHOO_TIMEOUT_MS),
       },
     );
     if (!res.ok) {
