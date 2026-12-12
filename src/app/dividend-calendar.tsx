@@ -1,4 +1,8 @@
-import type { MonthlyDividend } from "@/lib/dividend-schedule";
+import type {
+  DividendSource,
+  MonthlyDividend,
+  MonthlyDividendItem,
+} from "@/lib/dividend-schedule";
 
 /** 預設展開的月份數（含當月），方便一眼看到近期入帳明細 */
 const DEFAULT_OPEN_MONTHS = 3;
@@ -16,14 +20,45 @@ function shortDate(date: string): string {
   return date.slice(5).replace("-", "/");
 }
 
+const SOURCE_LABEL: Record<DividendSource, string> = {
+  exDividend: "已除息",
+  announced: "已公告",
+  estimated: "預估",
+};
+
+const SOURCE_BADGE: Record<DividendSource, string> = {
+  exDividend:
+    "bg-gray-950/5 text-gray-600 ring-gray-950/10 dark:bg-white/5 dark:text-gray-300 dark:ring-white/10",
+  announced:
+    "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-950/30 dark:text-emerald-400",
+  estimated:
+    "bg-amber-50 text-amber-700 ring-amber-600/20 dark:bg-amber-950/20 dark:text-amber-400",
+};
+
+/** 已公告除息日但金額待公告：標成「金額預估」，提醒金額還不是正式數字 */
+function sourceBadge(item: MonthlyDividendItem): { label: string; cls: string } {
+  if (item.source !== "estimated" && item.amountEstimated) {
+    return { label: "金額預估", cls: SOURCE_BADGE.estimated };
+  }
+  return { label: SOURCE_LABEL[item.source], cls: SOURCE_BADGE[item.source] };
+}
+
+/** 發放日文字：公告的實際日期直接寫，推估的加「約」 */
+function payDateText(item: MonthlyDividendItem): string {
+  return `${item.payDateConfirmed ? "" : "約 "}${shortDate(item.payDate)}`;
+}
+
 /** 預估各月股利入帳：每月一列（量條＋金額），點開看各檔明細 */
 export function DividendCalendar({
   months,
   incomplete,
+  announcementsUnavailable,
 }: {
   months: MonthlyDividend[];
   /** 有代號抓不到配息紀錄 */
   incomplete: boolean;
+  /** 有代號抓不到最新公告（只能用紀錄推估） */
+  announcementsUnavailable: boolean;
 }) {
   const max = Math.max(0, ...months.map((m) => m.totalTwd));
   const total = months.reduce((sum, m) => sum + m.totalTwd, 0);
@@ -42,8 +77,9 @@ export function DividendCalendar({
         </p>
       </div>
       <p className="mt-1 text-xs leading-5 text-gray-400 dark:text-gray-500 text-pretty">
-        依近 12 個月除息紀錄往後推一年；發放日為估計（台股除息後約 24 天、美股 ETF 約 4 天、美股個股約 3 週），以現有股數計算，美股金額已扣 30% 預扣稅，台股單筆滿 2 萬已扣 2.11% 二代健保
-        {incomplete && "；部分代號抓不到配息"}。
+        優先採用最新公告（台股取自證交所除權除息預告表、美股取自 Nasdaq，每 30 分鐘更新）；尚未公告的期別才依近 12 個月除息紀錄往後推一年。沒有公告發放日時以估計日期表示（標「約」：台股除息後約 24 天、美股 ETF 約 4 天、美股個股約 3 週）。以現有股數計算，美股金額已扣 30% 預扣稅，台股單筆滿 2 萬已扣 2.11% 二代健保
+        {incomplete && "；部分代號抓不到配息"}
+        {announcementsUnavailable && "；部分代號暫時抓不到最新公告，先以紀錄推估"}。
       </p>
 
       <ul className="mt-3 divide-y divide-gray-950/5 dark:divide-white/5">
@@ -98,14 +134,18 @@ export function DividendCalendar({
                             {item.symbol}
                           </span>
                         </span>
+                        <span
+                          className={`shrink-0 rounded px-1 text-[10px] font-medium ring-1 ring-inset ${sourceBadge(item).cls}`}
+                        >
+                          {sourceBadge(item).label}
+                        </span>
                         <span className="hidden shrink-0 text-gray-400 dark:text-gray-500 sm:inline">
-                          {item.projected ? "預估除息" : "已除息"} {shortDate(item.exDate)} · 約{" "}
-                          {shortDate(item.payDate)} 入帳
+                          除息 {shortDate(item.exDate)} · {payDateText(item)} 入帳
                         </span>
                         <span className="sm:hidden shrink-0 text-gray-400 dark:text-gray-500">
-                          約 {shortDate(item.payDate)}
+                          {payDateText(item)}
                         </span>
-                        <span className="sensitive hidden w-24 shrink-0 text-right text-gray-600 dark:text-gray-400 sm:inline">
+                        <span className="sensitive hidden w-28 shrink-0 text-right text-gray-600 dark:text-gray-400 sm:inline">
                           {item.perShare.toFixed(2)}
                           {item.market === "US" ? " USD" : " 元"}
                         </span>

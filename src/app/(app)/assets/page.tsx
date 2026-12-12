@@ -19,7 +19,15 @@ import { summarizeAssets } from "@/lib/asset-dashboard";
 import { recordDailySnapshot } from "@/lib/balance-sheet";
 import { todayTaipei } from "@/lib/dates";
 import { PLEDGE_ALERT_DAYS, pledgeExtensionDeadline } from "@/lib/loan-math";
-import { dividendTwd, projectMonthlyDividends } from "@/lib/dividend-schedule";
+import {
+  fetchAnnouncedDividends,
+  fetchTwseExDividendSchedule,
+} from "@/lib/dividend-announcements";
+import {
+  dividendTwd,
+  estimateAnnualDividends,
+  projectMonthlyDividends,
+} from "@/lib/dividend-schedule";
 import { fetchDividendHistory } from "@/lib/prices";
 
 export const dynamic = "force-dynamic";
@@ -109,24 +117,38 @@ export default async function AssetsPage({
     }
   }
   const groups = [...symbolGroups.values()];
-  const dividendHistories = await Promise.all(
-    groups.map((g) => fetchDividendHistory(g.market, g.symbol)),
-  );
+  const dividendToday = todayTaipei();
+  // 證交所預告表一次抓全市場，各台股代號共用；與 Yahoo 紀錄、Nasdaq 同時抓
+  const twseSchedule = groups.some((g) => g.market === "TW")
+    ? fetchTwseExDividendSchedule()
+    : Promise.resolve(null);
+  const [dividendHistories, dividendAnnouncements] = await Promise.all([
+    Promise.all(groups.map((g) => fetchDividendHistory(g.market, g.symbol))),
+    Promise.all(
+      groups.map((g) => fetchAnnouncedDividends(g.market, g.symbol, twseSchedule)),
+    ),
+  ]);
   const symbolSummary = groups.map((g, i) => {
     const history = dividendHistories[i];
-    const dps =
+    // 近 12 個月實際配息為底，已公告的新一期取代去年同期；抓不到公告就只用紀錄推估
+    const annual =
       history === null
         ? null
-        : history.events.reduce((sum, event) => sum + event.amount, 0);
+        : estimateAnnualDividends(
+            history.events,
+            dividendAnnouncements[i] ?? [],
+            dividendToday,
+          );
     return {
       ...g,
-      dividendPerShare: dps,
+      dividendPerShare: annual === null ? null : annual.perShare,
+      dividendIncludesAnnounced: annual?.includesAnnounced ?? false,
       // 逐期換算實際入帳金額再加總：美股扣 30% 預扣稅；
       // 台股二代健保以「單筆」滿 2 萬判斷，不能用年配息總額算
       dividendTwd:
-        history === null
+        annual === null
           ? null
-          : history.events.reduce(
+          : annual.events.reduce(
               (sum, event) =>
                 sum +
                 dividendTwd(g.totalShares, event.amount, g.market, sheet.usdTwd),
@@ -139,24 +161,28 @@ export default async function AssetsPage({
     0,
   );
   const dividendIncomplete = symbolSummary.some((s) => s.dividendTwd === null);
-  // 預估各月股利入帳：近 12 個月除息紀錄往後推一年
+  // 有代號抓不到最新公告（來源失敗），各月入帳只能靠紀錄推估
+  const announcementsUnavailable = dividendAnnouncements.some((a) => a === null);
+  // 預估各月股利入帳：已除息紀錄＋已公告配息，其餘依近 12 個月紀錄往後推一年
   const monthlyDividends = projectMonthlyDividends(
     groups.flatMap((g, i) => {
       const history = dividendHistories[i];
-      return history
+      const announced = dividendAnnouncements[i] ?? [];
+      return history || announced.length > 0
         ? [
             {
               symbol: g.symbol,
               name: g.name,
               market: g.market,
               shares: g.totalShares,
-              isEtf: history.isEtf,
-              events: history.events,
+              isEtf: history?.isEtf ?? false,
+              events: history?.events ?? [],
+              announced,
             },
           ]
         : [];
     }),
-    todayTaipei(),
+    dividendToday,
     sheet.usdTwd,
   );
 
@@ -282,7 +308,7 @@ export default async function AssetsPage({
             defaultView={brokerFilter || symbolFilter || sort ? "detail" : "summary"}
             summary={
               <section className="mt-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10">
-                <p className="text-xs text-gray-400 dark:text-gray-500">年配息以近 12 個月估算；美股預估年股利已扣 30% 預扣稅；台股單筆滿 2 萬已扣 2.11% 二代健保</p>
+                <p className="text-xs text-gray-400 dark:text-gray-500 text-pretty">年配息以近 12 個月實際配息估算，已公告的新一期配息會取代去年同期（標「新」）；美股預估年股利已扣 30% 預扣稅；台股單筆滿 2 萬已扣 2.11% 二代健保</p>
                 {/* 桌面表頭；手機每列自帶標籤 */}
                 <div className="mt-2 hidden text-xs text-gray-400 dark:text-gray-500 sm:grid sm:grid-cols-[1fr_5rem_7rem_6rem_7rem] sm:items-center sm:gap-3">
                   <span>名稱</span>
@@ -331,6 +357,14 @@ export default async function AssetsPage({
                             : `${s.dividendPerShare.toFixed(2)}${
                                 s.market === "US" ? " USD" : " 元"
                               }`}
+                          {s.dividendIncludesAnnounced && (
+                            <span
+                              title="含已公告的最新一期配息"
+                              className="ml-1 rounded bg-emerald-50 px-1 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20 dark:bg-emerald-950/30 dark:text-emerald-400"
+                            >
+                              新
+                            </span>
+                          )}
                         </span>
                         <span className="sm:hidden"> · </span>
                         <span className="sm:text-right">
@@ -485,6 +519,7 @@ export default async function AssetsPage({
           <DividendCalendar
             months={monthlyDividends}
             incomplete={dividendIncomplete}
+            announcementsUnavailable={announcementsUnavailable}
           />
         )}
 

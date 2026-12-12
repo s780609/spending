@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   dividendTwd,
+  estimateAnnualDividends,
   estimatePayDate,
   projectMonthlyDividends,
   type DividendHolding,
@@ -99,10 +100,15 @@ describe("projectMonthlyDividends", () => {
       exDate: "2026-11-18",
       perShare: 3.448,
       amountTwd: Math.round(5081 * 3.448),
-      projected: true,
+      source: "estimated",
+      amountEstimated: true,
+      payDateConfirmed: false,
     });
     const aug = result.find((m) => m.month === "2027-08");
-    expect(aug?.items[0]).toMatchObject({ perShare: 4.75, projected: true });
+    expect(aug?.items[0]).toMatchObject({
+      perShare: 4.75,
+      source: "estimated",
+    });
   });
 
   it("季配：推估金額用最近一期，台積電 12 月除息落在 1 月入帳", () => {
@@ -148,7 +154,9 @@ describe("projectMonthlyDividends", () => {
       exDate: "2026-10-25",
       payDate: "2026-11-18",
       amountTwd: 2000,
-      projected: false,
+      source: "exDividend",
+      amountEstimated: false,
+      payDateConfirmed: false,
     });
   });
 
@@ -206,5 +214,242 @@ describe("projectMonthlyDividends", () => {
     );
     const total = result.reduce((sum, m) => sum + m.items.length, 0);
     expect(total).toBe(1);
+  });
+});
+
+describe("projectMonthlyDividends：已公告配息優先、沒公告才推估", () => {
+  const tsmcEvents = [
+    { exDate: "2025-12-11", amount: 5 },
+    { exDate: "2026-03-17", amount: 6 },
+    { exDate: "2026-06-11", amount: 6 },
+    { exDate: "2026-09-16", amount: 7 },
+  ];
+
+  it("已公告的新一期取代同期推估，金額用公告值，後續季配推估也跟著用最新金額", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "2330",
+          shares: 1000,
+          events: tsmcEvents,
+          announced: [{ exDate: "2026-12-10", amount: 8, payDate: null }],
+        }),
+      ],
+      TODAY,
+      32,
+    );
+    const items = result.flatMap((m) => m.items);
+    // 12 月那期只列公告的一筆，不再另外推估 2026-12-11
+    const decPayout = items.filter((i) => i.exDate.startsWith("2026-12"));
+    expect(decPayout).toHaveLength(1);
+    expect(decPayout[0]).toMatchObject({
+      exDate: "2026-12-10",
+      perShare: 8,
+      source: "announced",
+      amountEstimated: false,
+      payDateConfirmed: false,
+      payDate: "2027-01-03",
+    });
+    // 2027 年 3 月那期推估改用最新公告金額 8
+    const mar = items.find((i) => i.exDate === "2027-03-17");
+    expect(mar).toMatchObject({ perShare: 8, source: "estimated" });
+  });
+
+  it("公告有發放日時用公告日期，並標為確定", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "VOO",
+          market: "US",
+          isEtf: true,
+          shares: 10,
+          events: [
+            { exDate: "2026-03-26", amount: 1.8 },
+            { exDate: "2026-06-29", amount: 1.75 },
+            { exDate: "2026-09-28", amount: 1.9 },
+          ],
+          announced: [
+            { exDate: "2026-12-21", amount: 2.1, payDate: "2026-12-23" },
+          ],
+        }),
+      ],
+      TODAY,
+      30,
+    );
+    const dec = result.find((m) => m.month === "2026-12");
+    expect(dec?.items[0]).toMatchObject({
+      exDate: "2026-12-21",
+      payDate: "2026-12-23",
+      payDateConfirmed: true,
+      perShare: 2.1,
+      source: "announced",
+    });
+  });
+
+  it("已公告除息日但金額待公告：日期用公告，金額沿用推估並標記", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "006208",
+          isEtf: true,
+          shares: 1000,
+          events: [
+            { exDate: "2025-11-18", amount: 3.448 },
+            { exDate: "2026-07-16", amount: 4.75 },
+          ],
+          announced: [{ exDate: "2026-11-20", amount: null, payDate: null }],
+        }),
+      ],
+      TODAY,
+      32,
+    );
+    const items = result.flatMap((m) => m.items);
+    const nov = items.filter((i) => i.exDate.startsWith("2026-11"));
+    expect(nov).toHaveLength(1);
+    expect(nov[0]).toMatchObject({
+      exDate: "2026-11-20",
+      // 半年配：金額用去年同期
+      perShare: 3.448,
+      source: "announced",
+      amountEstimated: true,
+    });
+  });
+
+  it("公告對應到已除息紀錄時不重複列入，只補實際發放日", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "MSFT",
+          market: "US",
+          shares: 10,
+          events: [{ exDate: "2026-10-21", amount: 0.91 }],
+          announced: [
+            { exDate: "2026-10-20", amount: 0.91, payDate: "2026-11-13" },
+          ],
+        }),
+      ],
+      TODAY,
+      30,
+    );
+    const items = result.flatMap((m) => m.items);
+    const recorded = items.filter((i) => i.exDate.startsWith("2026-10"));
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({
+      exDate: "2026-10-21",
+      payDate: "2026-11-13",
+      payDateConfirmed: true,
+      source: "exDividend",
+    });
+  });
+
+  it("沒有公告資料（抓不到）時行為與純推估相同", () => {
+    const base = holding({ symbol: "2330", shares: 1000, events: tsmcEvents });
+    const without = projectMonthlyDividends([base], TODAY, 32);
+    const withEmpty = projectMonthlyDividends(
+      [{ ...base, announced: [] }],
+      TODAY,
+      32,
+    );
+    expect(withEmpty).toEqual(without);
+    expect(
+      without.flatMap((m) => m.items).every((i) => i.source !== "announced"),
+    ).toBe(true);
+  });
+
+  it("太舊的公告（紀錄應已涵蓋）不採用", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "CCC",
+          events: [],
+          announced: [{ exDate: "2026-08-01", amount: 1, payDate: null }],
+        }),
+      ],
+      TODAY,
+      32,
+    );
+    expect(result.every((m) => m.items.length === 0)).toBe(true);
+  });
+
+  it("除息日已過但 Yahoo 還沒更新的公告，視為已除息", () => {
+    const result = projectMonthlyDividends(
+      [
+        holding({
+          symbol: "DDD",
+          events: [],
+          announced: [{ exDate: "2026-11-01", amount: 1.5, payDate: null }],
+        }),
+      ],
+      TODAY,
+      32,
+    );
+    expect(result.flatMap((m) => m.items)[0]).toMatchObject({
+      exDate: "2026-11-01",
+      source: "exDividend",
+      perShare: 1.5,
+    });
+  });
+});
+
+describe("estimateAnnualDividends", () => {
+  const events = [
+    { exDate: "2025-12-11", amount: 5 },
+    { exDate: "2026-03-17", amount: 6 },
+    { exDate: "2026-06-11", amount: 6 },
+    { exDate: "2026-09-16", amount: 7 },
+  ];
+
+  it("沒有公告時就是近 12 個月合計", () => {
+    const result = estimateAnnualDividends(events, [], TODAY);
+    expect(result.perShare).toBe(24);
+    expect(result.includesAnnounced).toBe(false);
+  });
+
+  it("已公告新一期取代去年同期", () => {
+    const result = estimateAnnualDividends(
+      events,
+      [{ exDate: "2026-12-10", amount: 8, payDate: null }],
+      TODAY,
+    );
+    expect(result.perShare).toBe(6 + 6 + 7 + 8);
+    expect(result.events).toHaveLength(4);
+    expect(result.includesAnnounced).toBe(true);
+  });
+
+  it("金額待公告的不影響年估算", () => {
+    const result = estimateAnnualDividends(
+      events,
+      [{ exDate: "2026-12-10", amount: null, payDate: null }],
+      TODAY,
+    );
+    expect(result.perShare).toBe(24);
+    expect(result.includesAnnounced).toBe(false);
+  });
+
+  it("已在紀錄中的配息不重複計入", () => {
+    const result = estimateAnnualDividends(
+      events,
+      [{ exDate: "2026-09-15", amount: 7, payDate: "2026-10-09" }],
+      TODAY,
+    );
+    expect(result.perShare).toBe(24);
+    expect(result.includesAnnounced).toBe(false);
+  });
+
+  it("找不到去年同期時加入，並剔除已滿一年的舊紀錄", () => {
+    const result = estimateAnnualDividends(
+      [
+        { exDate: "2025-11-20", amount: 1 },
+        { exDate: "2026-05-20", amount: 1 },
+      ],
+      [{ exDate: "2026-12-20", amount: 2, payDate: null }],
+      TODAY,
+    );
+    // 2025-11-20 在 2026-12-20 一年前之外：剔除；2026-05-20 保留
+    expect(result.events.map((e) => e.exDate)).toEqual([
+      "2026-05-20",
+      "2026-12-20",
+    ]);
+    expect(result.perShare).toBe(3);
   });
 });

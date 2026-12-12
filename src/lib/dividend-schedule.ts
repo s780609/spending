@@ -1,4 +1,5 @@
 import { shiftMonth } from "./dates";
+import type { AnnouncedDividend } from "./dividend-announcements";
 import type { DividendEvent } from "./prices";
 
 /**
@@ -10,6 +11,12 @@ const PAY_LAG_DAYS = { TW: 24, US_ETF: 4, US_STOCK: 21 } as const;
 
 /** 推估的除息日與實際除息日相差在此天數內，視為同一期配息（避免重複計入） */
 const SAME_PAYOUT_DAYS = 20;
+
+/** 不同來源（Yahoo／證交所／Nasdaq）的除息日相差在此天數內，視為同一筆配息（時區、資料延遲） */
+const SAME_EVENT_DAYS = 7;
+
+/** 已公告配息除息日早於今天此天數以上者不採用（應已出現在近 12 個月紀錄） */
+const ANNOUNCED_LOOKBACK_DAYS = 45;
 
 /** 美股股利預扣稅率（台灣居民適用 30%） */
 export const US_WITHHOLDING_RATE = 0.3;
@@ -48,7 +55,17 @@ export interface DividendHolding {
   isEtf: boolean;
   /** 近 12 個月配息紀錄，由舊到新 */
   events: DividendEvent[];
+  /** 已公告配息（證交所預告表／Nasdaq），優先於推估；沒有或抓不到可省略 */
+  announced?: readonly AnnouncedDividend[];
 }
+
+/**
+ * 配息資料來源：
+ * - exDividend：已除息（實際紀錄）
+ * - announced：已公告、尚未除息
+ * - estimated：依去年同期推估
+ */
+export type DividendSource = "exDividend" | "announced" | "estimated";
 
 export interface MonthlyDividendItem {
   symbol: string;
@@ -56,14 +73,17 @@ export interface MonthlyDividendItem {
   market: string;
   /** 除息日 YYYY-MM-DD */
   exDate: string;
-  /** 推估發放日 YYYY-MM-DD */
+  /** 發放日 YYYY-MM-DD（payDateConfirmed＝false 時為推估） */
   payDate: string;
+  /** 發放日是否為來源公告的實際日期 */
+  payDateConfirmed: boolean;
   /** 每股金額（原幣別、稅前） */
   perShare: number;
   /** 入帳台幣金額（美股為扣 30% 預扣稅後；台股單筆滿 2 萬扣二代健保） */
   amountTwd: number;
-  /** true＝依去年同期推估的除息；false＝已除息（實際紀錄），僅發放日為估計 */
-  projected: boolean;
+  source: DividendSource;
+  /** 每股金額是否為推估（推估的配息，或已公告除息日但金額待公告） */
+  amountEstimated: boolean;
 }
 
 export interface MonthlyDividend {
@@ -80,9 +100,13 @@ function addDays(date: string, days: number): string {
 }
 
 function addYear(date: string): string {
-  const [year, month, day] = date.split("-").map(Number);
   // 2/29 遇平年由 Date 自動進位到 3/1，推估用途可接受
-  const d = new Date(Date.UTC(year + 1, month - 1, day));
+  return addYears(date, 1);
+}
+
+function addYears(date: string, years: number): string {
+  const [year, month, day] = date.split("-").map(Number);
+  const d = new Date(Date.UTC(year + years, month - 1, day));
   return d.toISOString().slice(0, 10);
 }
 
@@ -108,10 +132,109 @@ export function estimatePayDate(
 }
 
 /**
+ * 把已公告配息分成兩類：
+ * - 對應到近 12 個月某筆實際紀錄（同一筆配息）：只用來補實際發放日
+ * - 新的配息（紀錄裡還沒有）：除息日在 ANNOUNCED_LOOKBACK_DAYS 天內或之後才採用
+ */
+export function splitAnnouncements(
+  events: readonly DividendEvent[],
+  announced: readonly AnnouncedDividend[],
+  today: string,
+): {
+  /** 實際紀錄除息日 → 公告的發放日 */
+  payDates: Map<string, string>;
+  /** 尚未出現在實際紀錄的已公告配息，由舊到新 */
+  fresh: AnnouncedDividend[];
+} {
+  const payDates = new Map<string, string>();
+  const fresh: AnnouncedDividend[] = [];
+  const earliest = addDays(today, -ANNOUNCED_LOOKBACK_DAYS);
+  for (const item of announced) {
+    const match = events.find(
+      (event) => daysBetween(event.exDate, item.exDate) <= SAME_EVENT_DAYS,
+    );
+    if (match) {
+      if (item.payDate && !payDates.has(match.exDate)) {
+        payDates.set(match.exDate, item.payDate);
+      }
+      continue;
+    }
+    if (item.exDate < earliest) {
+      continue;
+    }
+    const duplicate = fresh.some(
+      (other) => daysBetween(other.exDate, item.exDate) <= SAME_EVENT_DAYS,
+    );
+    if (!duplicate) {
+      fresh.push(item);
+    }
+  }
+  fresh.sort((a, b) => a.exDate.localeCompare(b.exDate));
+  return { payDates, fresh };
+}
+
+export interface AnnualDividendEstimate {
+  /** 估算採用的各期配息（每股、原幣別），由舊到新 */
+  events: DividendEvent[];
+  /** 每股年配息合計 */
+  perShare: number;
+  /** 是否有已公告的新一期配息取代去年同期 */
+  includesAnnounced: boolean;
+}
+
+/**
+ * 估算一年份的配息：以近 12 個月實際紀錄為底，
+ * 已公告且金額確定的新一期配息取代去年同期那一筆（反映最新配息金額）；
+ * 找不到去年同期時直接加入，並剔除距該期已滿一年的舊紀錄。
+ */
+export function estimateAnnualDividends(
+  events: readonly DividendEvent[],
+  announced: readonly AnnouncedDividend[],
+  today: string,
+): AnnualDividendEstimate {
+  const { fresh } = splitAnnouncements(events, announced, today);
+  let result: DividendEvent[] = [...events];
+  let includesAnnounced = false;
+
+  for (const item of fresh) {
+    if (item.amount === null) {
+      continue;
+    }
+    const lastYear = addYears(item.exDate, -1);
+    let bestIndex = -1;
+    let bestGap = Infinity;
+    result.forEach((event, index) => {
+      const gap = daysBetween(event.exDate, lastYear);
+      if (gap <= SAME_PAYOUT_DAYS && gap < bestGap) {
+        bestIndex = index;
+        bestGap = gap;
+      }
+    });
+    const replacement = { exDate: item.exDate, amount: item.amount };
+    if (bestIndex >= 0) {
+      result[bestIndex] = replacement;
+    } else {
+      result = result.filter((event) => event.exDate > lastYear);
+      result.push(replacement);
+    }
+    includesAnnounced = true;
+  }
+
+  result.sort((a, b) => a.exDate.localeCompare(b.exDate));
+  return {
+    events: result,
+    perShare: result.reduce((sum, event) => sum + event.amount, 0),
+    includesAnnounced,
+  };
+}
+
+/**
  * 推估未來 months 個月（含 today 當月）每月的股利入帳（以台幣計，美股為扣 30% 預扣稅後）。
- * - 已除息、推估發放日落在當月或之後的配息：照實際金額列入
- * - 近 12 個月每一期配息往後推一年，作為下一次同期配息；
- *   金額季配以上用最近一期（反映調升），半年／年配用去年同期（上下半年金額常不同）
+ * 優先順序：已除息實際紀錄 → 已公告配息 → 依去年同期推估。
+ * - 已除息、發放日落在當月或之後的配息：照實際金額列入；發放日有公告用公告日
+ * - 已公告的新配息：照公告除息日、金額、發放日列入；金額待公告時沿用推估金額
+ * - 近 12 個月每一期配息往後推一年，作為下一次同期配息（該期已公告則不再推估）；
+ *   金額季配以上用最近一期（含已公告，反映調升），半年／年配用去年同期（上下半年金額常不同）
  * 每月內依發放日排序；沒有入帳的月份也會列出（totalTwd = 0）。
  */
 export function projectMonthlyDividends(
@@ -130,14 +253,38 @@ export function projectMonthlyDividends(
   );
 
   for (const holding of holdings) {
-    if (holding.shares <= 0 || holding.events.length === 0) {
+    if (holding.shares <= 0) {
       continue;
     }
-    const latestAmount = holding.events[holding.events.length - 1].amount;
+    const { payDates, fresh } = splitAnnouncements(
+      holding.events,
+      holding.announced ?? [],
+      today,
+    );
+    if (holding.events.length === 0 && fresh.length === 0) {
+      continue;
+    }
+
+    // 最近一期已知金額（實際紀錄或已公告），季配以上的推估用它
+    const known = [
+      ...holding.events,
+      ...fresh.flatMap((item) =>
+        item.amount === null ? [] : [{ exDate: item.exDate, amount: item.amount }],
+      ),
+    ].sort((a, b) => a.exDate.localeCompare(b.exDate));
+    const latestAmount = known.length > 0 ? known[known.length - 1].amount : null;
     const frequent = holding.events.length >= FREQUENT_PAYOUTS;
 
-    const push = (exDate: string, perShare: number, projected: boolean) => {
-      const payDate = estimatePayDate(exDate, holding.market, holding.isEtf);
+    const push = (
+      exDate: string,
+      perShare: number,
+      source: DividendSource,
+      amountEstimated: boolean,
+      confirmedPayDate: string | null,
+    ) => {
+      const payDate =
+        confirmedPayDate ??
+        estimatePayDate(exDate, holding.market, holding.isEtf);
       const month = payDate.slice(0, 7);
       if (month < firstMonth || month > lastMonth) {
         return;
@@ -148,21 +295,64 @@ export function projectMonthlyDividends(
         market: holding.market,
         exDate,
         payDate,
+        payDateConfirmed: confirmedPayDate !== null,
         perShare,
         amountTwd: dividendTwd(holding.shares, perShare, holding.market, usdTwd),
-        projected,
+        source,
+        amountEstimated,
       });
     };
 
+    /** 去年同期那一筆的金額（半年／年配推估用） */
+    const lastYearAmount = (exDate: string): number | null => {
+      const target = addYears(exDate, -1);
+      const match = holding.events.find(
+        (event) => daysBetween(event.exDate, target) <= SAME_PAYOUT_DAYS,
+      );
+      return match ? match.amount : null;
+    };
+
+    for (const item of fresh) {
+      const amount =
+        item.amount ??
+        (frequent ? latestAmount : (lastYearAmount(item.exDate) ?? latestAmount));
+      if (amount === null) {
+        continue;
+      }
+      push(
+        item.exDate,
+        amount,
+        item.exDate <= today ? "exDividend" : "announced",
+        item.amount === null,
+        item.payDate,
+      );
+    }
+
     for (const event of holding.events) {
-      push(event.exDate, event.amount, false);
+      push(
+        event.exDate,
+        event.amount,
+        "exDividend",
+        false,
+        payDates.get(event.exDate) ?? null,
+      );
 
       const nextExDate = addYear(event.exDate);
-      const alreadyRecorded = holding.events.some(
-        (other) => daysBetween(other.exDate, nextExDate) <= SAME_PAYOUT_DAYS,
-      );
+      const alreadyRecorded =
+        holding.events.some(
+          (other) => daysBetween(other.exDate, nextExDate) <= SAME_PAYOUT_DAYS,
+        ) ||
+        fresh.some(
+          (item) => daysBetween(item.exDate, nextExDate) <= SAME_PAYOUT_DAYS,
+        );
       if (!alreadyRecorded) {
-        push(nextExDate, frequent ? latestAmount : event.amount, true);
+        push(
+          nextExDate,
+          frequent && latestAmount !== null ? latestAmount : event.amount,
+          "estimated",
+          true,
+          null,
+        );
       }
     }
   }
