@@ -1,7 +1,9 @@
+import { after } from "next/server";
 import { login } from "@/app/actions";
 import { PasswordInput } from "@/app/password-input";
 import { SubmitButton } from "@/app/submit-button";
 import { LOGIN_WINDOW_MINUTES } from "@/lib/auth";
+import { warmDb } from "@/lib/db-warmup";
 
 const LOGIN_ERRORS: Record<string, string> = {
   "1": "密碼錯誤，請再試一次",
@@ -15,6 +17,8 @@ export default async function LoginPage({
   searchParams: Promise<{ error?: string }>;
 }) {
   const { error } = await searchParams;
+  // 打開登入頁就先喚醒資料庫，輸入密碼的這幾秒讓它開好機，登入後的頁面不用再等
+  after(warmDb);
 
   return (
     <main className="flex flex-1 items-center justify-center px-4">

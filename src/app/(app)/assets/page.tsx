@@ -1,5 +1,6 @@
 import { asc } from "drizzle-orm";
 import Link from "next/link";
+import { Suspense } from "react";
 import { addHolding, addLoan, deleteHolding, deleteLoan } from "@/app/actions";
 import { AddPanel } from "@/app/add-panel";
 import { NetWorthChart } from "@/app/asset-charts";
@@ -14,21 +15,16 @@ import { PledgeExtendButton } from "@/app/pledge-extend-button";
 import { PledgeExtensionAlert, type PledgeExtensionItem } from "@/app/pledge-extension-alert";
 import { SharesEditor } from "@/app/shares-editor";
 import { getDb } from "@/db";
-import { networthSnapshots } from "@/db/schema";
+import { holdings, networthSnapshots } from "@/db/schema";
 import { summarizeAssets } from "@/lib/asset-dashboard";
-import { recordDailySnapshot } from "@/lib/balance-sheet";
+import {
+  type AssetDividends,
+  fetchDividendSources,
+  summarizeDividends,
+} from "@/lib/asset-dividends";
+import { type BalanceSheet, recordDailySnapshot } from "@/lib/balance-sheet";
 import { todayTaipei } from "@/lib/dates";
 import { PLEDGE_ALERT_DAYS, pledgeExtensionDeadline } from "@/lib/loan-math";
-import {
-  fetchAnnouncedDividends,
-  fetchTwseExDividendSchedule,
-} from "@/lib/dividend-announcements";
-import {
-  dividendTwd,
-  estimateAnnualDividends,
-  projectMonthlyDividends,
-} from "@/lib/dividend-schedule";
-import { fetchDividendHistory } from "@/lib/prices";
 
 export const dynamic = "force-dynamic";
 
@@ -53,206 +49,92 @@ function assetHref(broker?: string, symbol?: string, sort?: string): string {
   return query ? `/assets?${query}` : "/assets";
 }
 
+/** 區塊載入中的骨架（高度貼近實際內容，避免載完時版面大幅跳動） */
+function BlockSkeleton({ className }: { className: string }) {
+  return (
+    <div
+      className={`mt-3 animate-pulse rounded-2xl bg-gray-200/70 dark:bg-gray-700/70 ${className}`}
+    />
+  );
+}
+
+interface Filters {
+  broker?: string;
+  symbol?: string;
+  sort?: string;
+}
+
+type SheetPromise = Promise<BalanceSheet>;
+type DividendsPromise = Promise<AssetDividends>;
+
+/**
+ * 資產頁：外框與表單先出，各區塊各自等需要的資料、先好先顯示（Suspense 串流）。
+ * - 股價／匯率／貸款（資產負債表）：總覽、配置、持股明細、貸款
+ * - 配息（Yahoo＋證交所＋Nasdaq）：只需代號，與股價同時開始抓
+ * - 淨值走勢：等今日快照寫入後再讀
+ */
 export default async function AssetsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ broker?: string; symbol?: string; sort?: string }>;
+  searchParams: Promise<Filters>;
 }) {
-  const {
-    broker: brokerParam,
-    symbol: symbolParam,
-    sort: sortParam,
-  } = await searchParams;
-  const sort = sortParam === "value" ? "value" : undefined;
+  const filters = await searchParams;
 
   // 開頁同時計算資產負債並補記今日快照
-  const sheet = await recordDailySnapshot();
-  const assetSummary = summarizeAssets(sheet.holdings);
-
-  const brokers = [...new Set(sheet.holdings.map((h) => h.broker))];
-  const brokerFilter =
-    brokerParam && brokers.includes(brokerParam) ? brokerParam : undefined;
-  // 代號選項只列目前券商範圍內的，換券商時不相容的代號篩選自動失效
-  const brokerScoped = brokerFilter
-    ? sheet.holdings.filter((h) => h.broker === brokerFilter)
-    : sheet.holdings;
-  const symbols = [...new Set(brokerScoped.map((h) => h.symbol))];
-  const symbolFilter =
-    symbolParam && symbols.includes(symbolParam) ? symbolParam : undefined;
-  const filteredHoldings = symbolFilter
-    ? brokerScoped.filter((h) => h.symbol === symbolFilter)
-    : brokerScoped;
-  // 預設排序（市場、組內市值）由 computeBalanceSheet 給；選「市值」時不分市場重排
-  const visibleHoldings =
-    sort === "value"
-      ? [...filteredHoldings].sort((a, b) => b.valueTwd - a.valueTwd)
-      : filteredHoldings;
-  const visibleValue = visibleHoldings.reduce((sum, h) => sum + h.valueTwd, 0);
-
-  // 依代號彙總股數（不分券商），並以近一年配息估算年現金股利
-  const symbolGroups = new Map<
-    string,
-    {
-      symbol: string;
-      market: string;
-      name: string | null;
-      totalShares: number;
-      valueTwd: number;
-    }
-  >();
-  for (const h of sheet.holdings) {
-    const group = symbolGroups.get(h.symbol);
-    if (group) {
-      group.totalShares += h.shares;
-      group.valueTwd += h.valueTwd;
-      if (!group.name && h.name) group.name = h.name;
-    } else {
-      symbolGroups.set(h.symbol, {
-        symbol: h.symbol,
-        market: h.market,
-        name: h.name,
-        totalShares: h.shares,
-        valueTwd: h.valueTwd,
-      });
-    }
-  }
-  const groups = [...symbolGroups.values()];
-  const dividendToday = todayTaipei();
-  // 證交所預告表一次抓全市場，各台股代號共用；與 Yahoo 紀錄、Nasdaq 同時抓
-  const twseSchedule = groups.some((g) => g.market === "TW")
-    ? fetchTwseExDividendSchedule()
-    : Promise.resolve(null);
-  const [dividendHistories, dividendAnnouncements] = await Promise.all([
-    Promise.all(groups.map((g) => fetchDividendHistory(g.market, g.symbol))),
-    Promise.all(
-      groups.map((g) => fetchAnnouncedDividends(g.market, g.symbol, twseSchedule)),
-    ),
-  ]);
-  const symbolSummary = groups.map((g, i) => {
-    const history = dividendHistories[i];
-    // 近 12 個月實際配息為底，已公告的新一期取代去年同期；抓不到公告就只用紀錄推估
-    const annual =
-      history === null
-        ? null
-        : estimateAnnualDividends(
-            history.events,
-            dividendAnnouncements[i] ?? [],
-            dividendToday,
-          );
-    return {
-      ...g,
-      dividendPerShare: annual === null ? null : annual.perShare,
-      dividendIncludesAnnounced: annual?.includesAnnounced ?? false,
-      // 逐期換算實際入帳金額再加總：美股扣 30% 預扣稅；
-      // 台股二代健保以「單筆」滿 2 萬判斷，不能用年配息總額算
-      dividendTwd:
-        annual === null
-          ? null
-          : annual.events.reduce(
-              (sum, event) =>
-                sum +
-                dividendTwd(g.totalShares, event.amount, g.market, sheet.usdTwd),
-              0,
-            ),
-    };
-  });
-  const totalDividendTwd = symbolSummary.reduce(
-    (sum, s) => sum + (s.dividendTwd ?? 0),
-    0,
+  const sheetPromise = recordDailySnapshot();
+  // 配息只需要代號：直接查持股代號就開始抓，不等股價
+  const dividendSourcesPromise = getDb()
+    .select({ market: holdings.market, symbol: holdings.symbol })
+    .from(holdings)
+    .then(fetchDividendSources);
+  const dividendsPromise: DividendsPromise = Promise.all([
+    sheetPromise,
+    dividendSourcesPromise,
+  ]).then(([sheet, sources]) =>
+    summarizeDividends(sheet.holdings, sources, sheet.usdTwd, todayTaipei()),
   );
-  const dividendIncomplete = symbolSummary.some((s) => s.dividendTwd === null);
-  // 有代號抓不到最新公告（來源失敗），各月入帳只能靠紀錄推估
-  const announcementsUnavailable = dividendAnnouncements.some((a) => a === null);
-  // 預估各月股利入帳：已除息紀錄＋已公告配息，其餘依近 12 個月紀錄往後推一年
-  const monthlyDividends = projectMonthlyDividends(
-    groups.flatMap((g, i) => {
-      const history = dividendHistories[i];
-      const announced = dividendAnnouncements[i] ?? [];
-      return history || announced.length > 0
-        ? [
-            {
-              symbol: g.symbol,
-              name: g.name,
-              market: g.market,
-              shares: g.totalShares,
-              isEtf: history?.isEtf ?? false,
-              events: history?.events ?? [],
-              announced,
-            },
-          ]
-        : [];
-    }),
-    dividendToday,
-    sheet.usdTwd,
-  );
-
-  const snapshots = await getDb()
-    .select()
-    .from(networthSnapshots)
-    .orderBy(asc(networthSnapshots.date));
-
-  const chartData = snapshots.map((row) => ({
-    date: row.date,
-    netWorth: Number(row.netWorth),
-    leverage: row.leverage === null ? null : Number(row.leverage),
-  }));
-
-  // 質押展延期限：借貸日起每 6 個月須申請展期一次
-  const today = todayTaipei();
-  const pledgeExtensions = new Map(
-    sheet.loans
-      .filter((loan) => loan.type === "質押")
-      .map((loan) => [
-        loan.id,
-        pledgeExtensionDeadline(loan.startDate, today, loan.extensionCount),
-      ]),
-  );
-  // 期限在 PLEDGE_ALERT_DAYS 天內或已超期才跳提醒，最快到期／逾期最久者排前面
-  const pledgeAlertItems: PledgeExtensionItem[] = sheet.loans
-    .filter((loan) => {
-      const ext = pledgeExtensions.get(loan.id);
-      return ext !== undefined && ext.daysRemaining <= PLEDGE_ALERT_DAYS;
-    })
-    .map((loan) => {
-      const ext = pledgeExtensions.get(loan.id)!;
-      return {
-        key: String(loan.id),
-        name: loan.name,
-        deadline: ext.deadline,
-        daysRemaining: ext.daysRemaining,
-      };
-    })
-    .sort((a, b) => a.daysRemaining - b.daysRemaining);
+  // 沒有區塊等它時（例如沒有持股）避免未處理的 rejection；有等的區塊仍會拿到錯誤
+  dividendsPromise.catch(() => {});
 
   return (
     <>
       <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8">
-        <PledgeExtensionAlert items={pledgeAlertItems} today={today} />
+        <Suspense fallback={null}>
+          <PledgeAlertSection sheetPromise={sheetPromise} />
+        </Suspense>
         <PrivacyShield
           title="資產負債表"
           headerExtra={
-            <p className="text-xs text-gray-400 dark:text-gray-500">
-              美金匯率 {sheet.usdTwd ? sheet.usdTwd.toFixed(2) : "—"}
-              {sheet.fxStale && "（快取）"}
-            </p>
+            <Suspense
+              fallback={
+                <p className="text-xs text-gray-400 dark:text-gray-500">美金匯率 …</p>
+              }
+            >
+              <FxRate sheetPromise={sheetPromise} />
+            </Suspense>
           }
         >
 
-        <NetWorthHero
-          totalAssets={sheet.totalAssets}
-          totalLiabilities={sheet.totalLiabilities}
-          netWorth={sheet.netWorth}
-          leverage={sheet.leverage}
-        />
+        <Suspense fallback={<BlockSkeleton className="h-36" />}>
+          <HeroSection sheetPromise={sheetPromise} />
+        </Suspense>
 
         <section className="mt-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10">
           <h2 className="text-sm font-medium text-gray-950 dark:text-gray-50">
             淨資產與槓桿走勢
           </h2>
-          <div className="sensitive"><NetWorthChart data={chartData} /></div>
+          <Suspense
+            fallback={
+              <div className="mt-3 h-56 animate-pulse rounded-xl bg-gray-200/70 dark:bg-gray-700/70" />
+            }
+          >
+            <NetWorthChartSection sheetPromise={sheetPromise} />
+          </Suspense>
         </section>
 
-        <AllocationCard summary={assetSummary} />
+        <Suspense fallback={<BlockSkeleton className="h-40" />}>
+          <AllocationSection sheetPromise={sheetPromise} />
+        </Suspense>
 
         {/* ===== 資產：持股 ===== */}
         <AddPanel title="持股" buttonLabel="新增持股">
@@ -302,91 +184,261 @@ export default async function AssetsPage({
         </form>
         </AddPanel>
 
-        {sheet.holdings.length > 0 && (
-          <HoldingsView
-            // 有篩選／排序參數時只對明細有意義，預設落在明細
-            defaultView={brokerFilter || symbolFilter || sort ? "detail" : "summary"}
-            summary={
-              <section className="mt-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10">
-                <p className="text-xs text-gray-400 dark:text-gray-500 text-pretty">年配息以近 12 個月實際配息估算，已公告的新一期配息會取代去年同期（標「新」）；美股預估年股利已扣 30% 預扣稅；台股單筆滿 2 萬已扣 2.11% 二代健保</p>
-                {/* 桌面表頭；手機每列自帶標籤 */}
-                <div className="mt-2 hidden text-xs text-gray-400 dark:text-gray-500 sm:grid sm:grid-cols-[1fr_5rem_7rem_6rem_7rem] sm:items-center sm:gap-3">
-                  <span>名稱</span>
-                  <span className="text-right">股數</span>
-                  <span className="text-right">市值</span>
-                  <span className="text-right">每股配息</span>
-                  <span className="text-right">預估年股利</span>
-                </div>
-                <ul className="mt-1 divide-y divide-gray-950/5">
-                  {symbolSummary.map((s) => (
-                    <li key={s.symbol} className="py-2.5 sm:grid sm:grid-cols-[1fr_5rem_7rem_6rem_7rem] sm:items-center sm:gap-3">
-                      {/* 手機第一行：市場＋名稱＋股數；桌面拆成兩個欄位（sm:contents） */}
-                      <div className="flex items-center gap-3 sm:contents">
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
-                          <span
-                            className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-xs ring-1 ring-inset ${
-                              s.market === "TW"
-                                ? "bg-red-50 dark:bg-red-950/20 text-red-700 ring-red-600/20"
-                                : "bg-blue-50 text-blue-700 ring-blue-600/20"
-                            }`}
-                          >
-                            {s.market === "TW" ? "台" : "美"}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-sm text-gray-950 dark:text-gray-50">
-                            {s.name || s.symbol}
-                            <span className="ml-1 font-mono text-xs text-gray-400 dark:text-gray-500">
-                              {s.symbol}
-                            </span>
-                          </span>
-                        </div>
-                        <span className="sensitive shrink-0 text-sm font-medium text-gray-950 dark:text-gray-50 sm:text-right">
-                          {s.totalShares.toLocaleString("zh-TW")} 股
-                        </span>
-                      </div>
-                      {/* 手機第二行：市值／配息／年股利串成一行；桌面各自成欄 */}
-                      <p className="sensitive mt-1 text-xs text-gray-400 dark:text-gray-500 sm:contents">
-                        <span className="sm:text-right sm:text-sm sm:text-gray-950 sm:dark:text-gray-50">
-                          <span className="sm:hidden">市值 </span>
-                          {ntd(s.valueTwd)}
-                        </span>
-                        <span className="sm:hidden"> · </span>
-                        <span className="sm:text-right">
-                          <span className="sm:hidden">每股配息 </span>
-                          {s.dividendPerShare === null
-                            ? "—"
-                            : `${s.dividendPerShare.toFixed(2)}${
-                                s.market === "US" ? " USD" : " 元"
-                              }`}
-                          {s.dividendIncludesAnnounced && (
-                            <span
-                              title="含已公告的最新一期配息"
-                              className="ml-1 rounded bg-emerald-50 px-1 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20 dark:bg-emerald-950/30 dark:text-emerald-400"
-                            >
-                              新
-                            </span>
-                          )}
-                        </span>
-                        <span className="sm:hidden"> · </span>
-                        <span className="sm:text-right">
-                          <span className="sm:hidden">預估年現金股利 </span>
-                          <span className="font-medium text-gray-950 dark:text-gray-50">
-                            {s.dividendTwd === null ? "—" : ntd(s.dividendTwd)}
-                          </span>
-                        </span>
-                      </p>
-                    </li>
-                  ))}
-                </ul>
-                <p className="mt-1 border-t border-gray-950/10 dark:border-white/10 pt-2 text-right text-xs text-gray-600 dark:text-gray-400">
-                  預估年現金股利合計
-                  {dividendIncomplete && "（部分代號抓不到配息）"}{" "}
-                  <span className="sensitive text-sm font-semibold text-gray-950 dark:text-gray-50">
-                    {ntd(totalDividendTwd)}
-                  </span>
-                </p>
-              </section>
-            }
-            detail={
+        <Suspense fallback={<BlockSkeleton className="h-64" />}>
+          <HoldingsSection
+            sheetPromise={sheetPromise}
+            dividendsPromise={dividendsPromise}
+            filters={filters}
+          />
+        </Suspense>
+
+        <Suspense fallback={<BlockSkeleton className="h-72" />}>
+          <DividendCalendarSection
+            sheetPromise={sheetPromise}
+            dividendsPromise={dividendsPromise}
+          />
+        </Suspense>
+
+        {/* ===== 負債：貸款 ===== */}
+        <AddPanel title="負債" buttonLabel="新增貸款">
+        <form
+          action={addLoan}
+          className="mt-3 grid grid-cols-2 gap-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10 sm:grid-cols-3"
+        >
+          <input
+            type="text"
+            name="name"
+            placeholder="貸款名稱"
+            required
+            className={`${INPUT_CLS} col-span-2 sm:col-span-1`}
+          />
+          <select name="type" className={INPUT_CLS}>
+            <option value="質押">質押</option>
+            <option value="信貸">信貸</option>
+          </select>
+          <input
+            type="number"
+            name="principal"
+            placeholder="貸款金額"
+            step="any"
+            min={0}
+            required
+            className={INPUT_CLS}
+          />
+          <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
+            年利率
+            <input
+              type="number"
+              name="annualRate"
+              placeholder="%"
+              step="any"
+              min={0}
+              required
+              className={`${INPUT_CLS} w-20`}
+            />
+            %
+          </label>
+          <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
+            借貸日
+            <input
+              type="date"
+              name="startDate"
+              required
+              className={`${INPUT_CLS} flex-1`}
+            />
+          </label>
+          <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
+            期數
+            <input
+              type="number"
+              name="installments"
+              placeholder="信貸用"
+              min={1}
+              className={`${INPUT_CLS} w-20`}
+            />
+            月
+          </label>
+          <label className="col-span-2 flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 sm:col-span-2">
+            期限
+            <input type="date" name="termEnd" className={`${INPUT_CLS} flex-1`} />
+            <span className="text-xs text-gray-400 dark:text-gray-500">質押用（選填）</span>
+          </label>
+          <label className="col-span-2 flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 sm:col-span-3">
+            擔保
+            <input
+              type="text"
+              name="collateralSymbol"
+              placeholder="代號（2330）"
+              className={`${INPUT_CLS} w-32`}
+            />
+            <input
+              type="number"
+              name="collateralShares"
+              placeholder="股數"
+              step="any"
+              min={0}
+              className={`${INPUT_CLS} w-28`}
+            />
+            <span className="text-xs text-gray-400 dark:text-gray-500">質押用，填了會算維持率</span>
+          </label>
+          <button
+            type="submit"
+            className="col-span-2 rounded-full bg-gray-950 dark:bg-emerald-400 px-4 py-2.5 text-base font-medium text-white dark:text-gray-950 hover:bg-gray-800 dark:hover:bg-emerald-300 dark:hover:text-gray-950 sm:col-span-1 sm:py-2 sm:text-sm"
+          >
+            新增貸款
+          </button>
+        </form>
+        </AddPanel>
+
+        <Suspense fallback={<BlockSkeleton className="h-24" />}>
+          <LoansSection sheetPromise={sheetPromise} />
+        </Suspense>
+      </PrivacyShield>
+      </main>
+    </>
+  );
+}
+
+async function FxRate({ sheetPromise }: { sheetPromise: SheetPromise }) {
+  const sheet = await sheetPromise;
+  return (
+    <p className="text-xs text-gray-400 dark:text-gray-500">
+      美金匯率 {sheet.usdTwd ? sheet.usdTwd.toFixed(2) : "—"}
+      {sheet.fxStale && "（快取）"}
+    </p>
+  );
+}
+
+async function HeroSection({ sheetPromise }: { sheetPromise: SheetPromise }) {
+  const sheet = await sheetPromise;
+  return (
+        <NetWorthHero
+          totalAssets={sheet.totalAssets}
+          totalLiabilities={sheet.totalLiabilities}
+          netWorth={sheet.netWorth}
+          leverage={sheet.leverage}
+        />
+  );
+}
+
+async function AllocationSection({
+  sheetPromise,
+}: {
+  sheetPromise: SheetPromise;
+}) {
+  const sheet = await sheetPromise;
+  return <AllocationCard summary={summarizeAssets(sheet.holdings)} />;
+}
+
+async function NetWorthChartSection({
+  sheetPromise,
+}: {
+  sheetPromise: SheetPromise;
+}) {
+  // 等今日快照寫入後再讀，走勢才包含今天
+  await sheetPromise;
+  const snapshots = await getDb()
+    .select()
+    .from(networthSnapshots)
+    .orderBy(asc(networthSnapshots.date));
+  const chartData = snapshots.map((row) => ({
+    date: row.date,
+    netWorth: Number(row.netWorth),
+    leverage: row.leverage === null ? null : Number(row.leverage),
+  }));
+  return (
+    <div className="sensitive">
+      <NetWorthChart data={chartData} />
+    </div>
+  );
+}
+
+/** 質押展延期限：借貸日起每 6 個月須申請展期一次 */
+function pledgeExtensionsOf(sheet: BalanceSheet, today: string) {
+  return new Map(
+    sheet.loans
+      .filter((loan) => loan.type === "質押")
+      .map((loan) => [
+        loan.id,
+        pledgeExtensionDeadline(loan.startDate, today, loan.extensionCount),
+      ]),
+  );
+}
+
+async function PledgeAlertSection({
+  sheetPromise,
+}: {
+  sheetPromise: SheetPromise;
+}) {
+  const sheet = await sheetPromise;
+  const today = todayTaipei();
+  const pledgeExtensions = pledgeExtensionsOf(sheet, today);
+  // 期限在 PLEDGE_ALERT_DAYS 天內或已超期才跳提醒，最快到期／逾期最久者排前面
+  const pledgeAlertItems: PledgeExtensionItem[] = sheet.loans
+    .filter((loan) => {
+      const ext = pledgeExtensions.get(loan.id);
+      return ext !== undefined && ext.daysRemaining <= PLEDGE_ALERT_DAYS;
+    })
+    .map((loan) => {
+      const ext = pledgeExtensions.get(loan.id)!;
+      return {
+        key: String(loan.id),
+        name: loan.name,
+        deadline: ext.deadline,
+        daysRemaining: ext.daysRemaining,
+      };
+    })
+    .sort((a, b) => a.daysRemaining - b.daysRemaining);
+  return <PledgeExtensionAlert items={pledgeAlertItems} today={today} />;
+}
+
+async function HoldingsSection({
+  sheetPromise,
+  dividendsPromise,
+  filters,
+}: {
+  sheetPromise: SheetPromise;
+  dividendsPromise: DividendsPromise;
+  filters: Filters;
+}) {
+  const sheet = await sheetPromise;
+  if (sheet.holdings.length === 0) {
+    return null;
+  }
+  const { broker: brokerParam, symbol: symbolParam, sort: sortParam } = filters;
+  const sort = sortParam === "value" ? "value" : undefined;
+
+  const brokers = [...new Set(sheet.holdings.map((h) => h.broker))];
+  const brokerFilter =
+    brokerParam && brokers.includes(brokerParam) ? brokerParam : undefined;
+  // 代號選項只列目前券商範圍內的，換券商時不相容的代號篩選自動失效
+  const brokerScoped = brokerFilter
+    ? sheet.holdings.filter((h) => h.broker === brokerFilter)
+    : sheet.holdings;
+  const symbols = [...new Set(brokerScoped.map((h) => h.symbol))];
+  const symbolFilter =
+    symbolParam && symbols.includes(symbolParam) ? symbolParam : undefined;
+  const filteredHoldings = symbolFilter
+    ? brokerScoped.filter((h) => h.symbol === symbolFilter)
+    : brokerScoped;
+  // 預設排序（市場、組內市值）由 computeBalanceSheet 給；選「市值」時不分市場重排
+  const visibleHoldings =
+    sort === "value"
+      ? [...filteredHoldings].sort((a, b) => b.valueTwd - a.valueTwd)
+      : filteredHoldings;
+  const visibleValue = visibleHoldings.reduce((sum, h) => sum + h.valueTwd, 0);
+
+  return (
+    <HoldingsView
+      // 有篩選／排序參數時只對明細有意義，預設落在明細
+      defaultView={brokerFilter || symbolFilter || sort ? "detail" : "summary"}
+      summary={
+        // 彙總表要等配息資料；明細不用等，股價到了就能看
+        <Suspense fallback={<BlockSkeleton className="h-56" />}>
+          <DividendSummary dividendsPromise={dividendsPromise} />
+        </Suspense>
+      }
+      detail={
               <>
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   <span className="w-8 text-xs text-gray-400 dark:text-gray-500">券商</span>
@@ -511,110 +563,127 @@ export default async function AssetsPage({
                   </ul>
                 )}
               </>
-            }
-          />
-        )}
+      }
+    />
+  );
+}
 
-        {sheet.holdings.length > 0 && (
-          <DividendCalendar
-            months={monthlyDividends}
-            incomplete={dividendIncomplete}
-            announcementsUnavailable={announcementsUnavailable}
-          />
-        )}
+async function DividendSummary({
+  dividendsPromise,
+}: {
+  dividendsPromise: DividendsPromise;
+}) {
+  const dividends = await dividendsPromise;
+  return (
+              <section className="mt-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10">
+                <p className="text-xs text-gray-400 dark:text-gray-500 text-pretty">年配息以近 12 個月實際配息估算，已公告的新一期配息會取代去年同期（標「新」）；美股預估年股利已扣 30% 預扣稅；台股單筆滿 2 萬已扣 2.11% 二代健保</p>
+                {/* 桌面表頭；手機每列自帶標籤 */}
+                <div className="mt-2 hidden text-xs text-gray-400 dark:text-gray-500 sm:grid sm:grid-cols-[1fr_5rem_7rem_6rem_7rem] sm:items-center sm:gap-3">
+                  <span>名稱</span>
+                  <span className="text-right">股數</span>
+                  <span className="text-right">市值</span>
+                  <span className="text-right">每股配息</span>
+                  <span className="text-right">預估年股利</span>
+                </div>
+                <ul className="mt-1 divide-y divide-gray-950/5">
+                  {dividends.symbolSummary.map((s) => (
+                    <li key={s.symbol} className="py-2.5 sm:grid sm:grid-cols-[1fr_5rem_7rem_6rem_7rem] sm:items-center sm:gap-3">
+                      {/* 手機第一行：市場＋名稱＋股數；桌面拆成兩個欄位（sm:contents） */}
+                      <div className="flex items-center gap-3 sm:contents">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <span
+                            className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-xs ring-1 ring-inset ${
+                              s.market === "TW"
+                                ? "bg-red-50 dark:bg-red-950/20 text-red-700 ring-red-600/20"
+                                : "bg-blue-50 text-blue-700 ring-blue-600/20"
+                            }`}
+                          >
+                            {s.market === "TW" ? "台" : "美"}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-sm text-gray-950 dark:text-gray-50">
+                            {s.name || s.symbol}
+                            <span className="ml-1 font-mono text-xs text-gray-400 dark:text-gray-500">
+                              {s.symbol}
+                            </span>
+                          </span>
+                        </div>
+                        <span className="sensitive shrink-0 text-sm font-medium text-gray-950 dark:text-gray-50 sm:text-right">
+                          {s.totalShares.toLocaleString("zh-TW")} 股
+                        </span>
+                      </div>
+                      {/* 手機第二行：市值／配息／年股利串成一行；桌面各自成欄 */}
+                      <p className="sensitive mt-1 text-xs text-gray-400 dark:text-gray-500 sm:contents">
+                        <span className="sm:text-right sm:text-sm sm:text-gray-950 sm:dark:text-gray-50">
+                          <span className="sm:hidden">市值 </span>
+                          {ntd(s.valueTwd)}
+                        </span>
+                        <span className="sm:hidden"> · </span>
+                        <span className="sm:text-right">
+                          <span className="sm:hidden">每股配息 </span>
+                          {s.dividendPerShare === null
+                            ? "—"
+                            : `${s.dividendPerShare.toFixed(2)}${
+                                s.market === "US" ? " USD" : " 元"
+                              }`}
+                          {s.dividendIncludesAnnounced && (
+                            <span
+                              title="含已公告的最新一期配息"
+                              className="ml-1 rounded bg-emerald-50 px-1 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20 dark:bg-emerald-950/30 dark:text-emerald-400"
+                            >
+                              新
+                            </span>
+                          )}
+                        </span>
+                        <span className="sm:hidden"> · </span>
+                        <span className="sm:text-right">
+                          <span className="sm:hidden">預估年現金股利 </span>
+                          <span className="font-medium text-gray-950 dark:text-gray-50">
+                            {s.dividendTwd === null ? "—" : ntd(s.dividendTwd)}
+                          </span>
+                        </span>
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-1 border-t border-gray-950/10 dark:border-white/10 pt-2 text-right text-xs text-gray-600 dark:text-gray-400">
+                  預估年現金股利合計
+                  {dividends.incomplete && "（部分代號抓不到配息）"}{" "}
+                  <span className="sensitive text-sm font-semibold text-gray-950 dark:text-gray-50">
+                    {ntd(dividends.totalDividendTwd)}
+                  </span>
+                </p>
+              </section>
+  );
+}
 
-        {/* ===== 負債：貸款 ===== */}
-        <AddPanel title="負債" buttonLabel="新增貸款">
-        <form
-          action={addLoan}
-          className="mt-3 grid grid-cols-2 gap-3 rounded-2xl bg-white dark:bg-gray-900 p-4 shadow-sm ring-1 ring-gray-950/10 dark:ring-white/10 sm:grid-cols-3"
-        >
-          <input
-            type="text"
-            name="name"
-            placeholder="貸款名稱"
-            required
-            className={`${INPUT_CLS} col-span-2 sm:col-span-1`}
-          />
-          <select name="type" className={INPUT_CLS}>
-            <option value="質押">質押</option>
-            <option value="信貸">信貸</option>
-          </select>
-          <input
-            type="number"
-            name="principal"
-            placeholder="貸款金額"
-            step="any"
-            min={0}
-            required
-            className={INPUT_CLS}
-          />
-          <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
-            年利率
-            <input
-              type="number"
-              name="annualRate"
-              placeholder="%"
-              step="any"
-              min={0}
-              required
-              className={`${INPUT_CLS} w-20`}
-            />
-            %
-          </label>
-          <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
-            借貸日
-            <input
-              type="date"
-              name="startDate"
-              required
-              className={`${INPUT_CLS} flex-1`}
-            />
-          </label>
-          <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
-            期數
-            <input
-              type="number"
-              name="installments"
-              placeholder="信貸用"
-              min={1}
-              className={`${INPUT_CLS} w-20`}
-            />
-            月
-          </label>
-          <label className="col-span-2 flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 sm:col-span-2">
-            期限
-            <input type="date" name="termEnd" className={`${INPUT_CLS} flex-1`} />
-            <span className="text-xs text-gray-400 dark:text-gray-500">質押用（選填）</span>
-          </label>
-          <label className="col-span-2 flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400 sm:col-span-3">
-            擔保
-            <input
-              type="text"
-              name="collateralSymbol"
-              placeholder="代號（2330）"
-              className={`${INPUT_CLS} w-32`}
-            />
-            <input
-              type="number"
-              name="collateralShares"
-              placeholder="股數"
-              step="any"
-              min={0}
-              className={`${INPUT_CLS} w-28`}
-            />
-            <span className="text-xs text-gray-400 dark:text-gray-500">質押用，填了會算維持率</span>
-          </label>
-          <button
-            type="submit"
-            className="col-span-2 rounded-full bg-gray-950 dark:bg-emerald-400 px-4 py-2.5 text-base font-medium text-white dark:text-gray-950 hover:bg-gray-800 dark:hover:bg-emerald-300 dark:hover:text-gray-950 sm:col-span-1 sm:py-2 sm:text-sm"
-          >
-            新增貸款
-          </button>
-        </form>
-        </AddPanel>
+async function DividendCalendarSection({
+  sheetPromise,
+  dividendsPromise,
+}: {
+  sheetPromise: SheetPromise;
+  dividendsPromise: DividendsPromise;
+}) {
+  const sheet = await sheetPromise;
+  if (sheet.holdings.length === 0) {
+    return null;
+  }
+  const dividends = await dividendsPromise;
+  return (
+    <DividendCalendar
+      months={dividends.monthly}
+      incomplete={dividends.incomplete}
+      announcementsUnavailable={dividends.announcementsUnavailable}
+    />
+  );
+}
 
-        {sheet.loans.length > 0 && (
+async function LoansSection({ sheetPromise }: { sheetPromise: SheetPromise }) {
+  const sheet = await sheetPromise;
+  if (sheet.loans.length === 0) {
+    return null;
+  }
+  const pledgeExtensions = pledgeExtensionsOf(sheet, todayTaipei());
+  return (
           <CollapsibleSection title="貸款明細">
             <ul className="mt-3 space-y-2">
               {sheet.loans.map((loan) => (
@@ -740,9 +809,5 @@ export default async function AssetsPage({
               ))}
             </ul>
           </CollapsibleSection>
-        )}
-      </PrivacyShield>
-      </main>
-    </>
   );
 }

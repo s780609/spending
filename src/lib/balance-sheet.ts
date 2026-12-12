@@ -65,8 +65,25 @@ export async function computeBalanceSheet(): Promise<BalanceSheet> {
     db.select().from(loans),
   ]);
 
+  // 匯率、持股股價、擔保品股價同時抓（外部請求是頁面最慢的部分）
+  const [fetchedUsdTwd, quotes, collateralQuotes] = await Promise.all([
+    fetchUsdTwd(),
+    Promise.all(holdingRows.map((row) => fetchQuote(row.market, row.symbol))),
+    // 質押擔保品即時價（純數字代號視為台股）
+    Promise.all(
+      loanRows.map((row) =>
+        row.collateralSymbol
+          ? fetchQuote(
+              /^\d/.test(row.collateralSymbol) ? "TW" : "US",
+              row.collateralSymbol,
+            )
+          : Promise.resolve(null),
+      ),
+    ),
+  ]);
+
   // 匯率：抓到就更新快取，抓不到用快取墊底
-  let usdTwd = await fetchUsdTwd();
+  let usdTwd = fetchedUsdTwd;
   let fxStale = false;
   if (usdTwd !== null) {
     await db
@@ -85,20 +102,20 @@ export async function computeBalanceSheet(): Promise<BalanceSheet> {
     fxStale = true;
   }
 
-  const quotes = await Promise.all(
-    holdingRows.map((row) => fetchQuote(row.market, row.symbol)),
-  );
-
   const holdingViews: HoldingView[] = [];
+  // 抓到的股價寫回快取：各筆同時更新，不逐筆等待
+  const priceUpdates: Promise<unknown>[] = [];
   for (let i = 0; i < holdingRows.length; i++) {
     const row = holdingRows[i];
     let price = quotes[i];
     let priceStale = false;
     if (price !== null) {
-      await db
-        .update(holdings)
-        .set({ lastPrice: String(price), lastPriceAt: new Date() })
-        .where(eq(holdings.id, row.id));
+      priceUpdates.push(
+        db
+          .update(holdings)
+          .set({ lastPrice: String(price), lastPriceAt: new Date() })
+          .where(eq(holdings.id, row.id)),
+      );
     } else {
       price = row.lastPrice !== null ? Number(row.lastPrice) : 0;
       priceStale = true;
@@ -124,17 +141,7 @@ export async function computeBalanceSheet(): Promise<BalanceSheet> {
       : a.market.localeCompare(b.market),
   );
 
-  // 質押擔保品即時價（純數字代號視為台股）
-  const collateralQuotes = await Promise.all(
-    loanRows.map((row) =>
-      row.collateralSymbol
-        ? fetchQuote(
-            /^\d/.test(row.collateralSymbol) ? "TW" : "US",
-            row.collateralSymbol,
-          )
-        : Promise.resolve(null),
-    ),
-  );
+  await Promise.all(priceUpdates);
 
   const today = todayTaipei();
   const loanViews: LoanView[] = loanRows.map((row, index) => {
