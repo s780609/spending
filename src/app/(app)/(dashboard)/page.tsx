@@ -1,7 +1,6 @@
 import { asc, desc, isNotNull, notInArray, notLike, sql } from "drizzle-orm";
 import Link from "next/link";
-import type { ReactNode } from "react";
-import { NavPendingSkeleton } from "@/app/nav-pending-skeleton";
+import { type ReactNode, Suspense } from "react";
 import { ChangeBadge, SpendingHero, Sparkline } from "@/app/spending-dashboard";
 import { getDb } from "@/db";
 import {
@@ -83,7 +82,6 @@ function SummaryCard({
         <Sparkline values={spark} />
       </div>
       {children}
-      <NavPendingSkeleton topSelector="header" className="py-8" />
     </Link>
   );
 }
@@ -107,6 +105,15 @@ function daysAgo(today: string, days: number): string {
   return new Date(Date.parse(today) - days * 86_400_000).toISOString().slice(0, 10);
 }
 
+/** 區塊載入中的骨架（高度貼近實際內容，避免載完時版面大幅跳動） */
+function BlockSkeleton({ className }: { className: string }) {
+  return (
+    <div
+      className={`animate-pulse rounded-2xl bg-gray-200/70 dark:bg-gray-700/70 ${className}`}
+    />
+  );
+}
+
 function pledgeText(days: number): string {
   if (days < 0) {
     return `已超期 ${-days} 天`;
@@ -114,28 +121,21 @@ function pledgeText(days: number): string {
   return days === 0 ? "今天到期" : `剩 ${days} 天`;
 }
 
-export default async function DashboardPage() {
-  await generateRecurringExpenses();
+/**
+ * 開頁就開始的查詢（不 await），互不相依的同時跑：
+ * - 記帳支出、預算：等定期支出補產生完再查，才會含剛補上的定期支出
+ * - 家庭、快照、貸款、機車保養：與定期支出無關，立刻開始
+ */
+function startQueries(today: string) {
   const db = getDb();
-  const today = todayTaipei();
   const month = today.slice(0, 7);
+  const generated = generateRecurringExpenses();
 
   const expenseMonthExpr = sql<string>`to_char(${expenses.date}, 'YYYY-MM')`;
   const bankMonthExpr = sql<string>`to_char(${familyTransactions.date}, 'YYYY-MM')`;
   const cardMonthExpr = sql<string>`to_char(${familyCardTransactions.purchaseDate}, 'YYYY-MM')`;
 
-  const [
-    expenseTrend,
-    bankByMonthCat,
-    cardByMonthCat,
-    [latestStatement],
-    bankStatementMonths,
-    cardStatementMonths,
-    snapshots,
-    loanRows,
-    budget,
-    maintenance,
-  ] = await Promise.all([
+  const expenseTrend = generated.then(() =>
     db
       .select({
         month: expenseMonthExpr,
@@ -144,6 +144,10 @@ export default async function DashboardPage() {
       .from(expenses)
       .groupBy(expenseMonthExpr)
       .orderBy(expenseMonthExpr),
+  );
+  const budget = generated.then(() => getBudgetStatus(month));
+
+  const family = Promise.all([
     // 家庭支出與家庭頁「合併」同口徑：先取月 × 分類，再交給 familyEntriesBySource 排除
     db
       .select({
@@ -172,13 +176,30 @@ export default async function DashboardPage() {
       .limit(1),
     db.select({ month: familyStatements.month }).from(familyStatements),
     db.select({ month: familyCardStatements.month }).from(familyCardStatements),
-    db.select().from(networthSnapshots).orderBy(asc(networthSnapshots.date)),
-    db.select().from(loans),
-    getBudgetStatus(month),
-    getMaintenanceData(today),
   ]);
 
-  // ===== 資產（主卡） =====
+  const snapshots = db.select().from(networthSnapshots).orderBy(asc(networthSnapshots.date));
+  const loanRows = db.select().from(loans);
+  const maintenance = getMaintenanceData(today);
+
+  return {
+    expenseTrend,
+    budget,
+    family,
+    // Drizzle 查詢要被 then 才會執行，且每次 await 都會重查：包成 Promise 立刻開始，兩張卡共用同一份結果
+    snapshots: Promise.resolve(snapshots),
+    loanRows: Promise.resolve(loanRows),
+    maintenance,
+  };
+}
+
+type Queries = ReturnType<typeof startQueries>;
+
+/** 最新快照與約一個月前的比較基準 */
+function summarizeSnapshots(
+  snapshots: Awaited<Queries["snapshots"]>,
+  today: string,
+) {
   const latest = snapshots[snapshots.length - 1];
   const cutoff = daysAgo(today, NETWORTH_COMPARE_DAYS);
   const base = [...snapshots].reverse().find((s) => s.date <= cutoff) ?? snapshots[0];
@@ -190,24 +211,117 @@ export default async function DashboardPage() {
       : null;
   const totalAssets = latest ? Number(latest.totalAssets) : 0;
   const totalLiabilities = latest ? Number(latest.totalLiabilities) : 0;
+  return { latest, base, netWorth, netWorthChange, totalAssets, totalLiabilities };
+}
 
-  // ===== 記帳 =====
-  // 當月尚未結束：年累計不算當月，迷你折線畫到上個月
-  const expense = monthStats(expenseTrend, month, (m) => m < month);
-  const budgetTotal = budget.reduce((s, b) => s + b.budget, 0);
-  const budgetSpent = budget.reduce((s, b) => s + b.spent, 0);
+/**
+ * 總覽頁：標題與外框先出，淨資產、提醒與各摘要卡各自等需要的資料、先好先顯示（Suspense 串流）。
+ */
+export default async function DashboardPage() {
+  const today = todayTaipei();
+  const month = today.slice(0, 7);
+  const q = startQueries(today);
 
-  // ===== 家庭 =====
-  const familyTrend = monthlyTotals(familyEntriesBySource(bankByMonthCat, cardByMonthCat, "all"));
-  const family = monthStats(familyTrend, month);
-  // 迷你折線畫到帳戶與卡單都已匯入的最後一個月，避免尾端尚未匯入的月份偏低
-  const familyComplete = familyCompleteMonths(
-    bankStatementMonths.map((row) => row.month),
-    cardStatementMonths.map((row) => row.month),
+  return (
+    <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8">
+      <h1 className="text-2xl font-bold tracking-tight text-gray-950 dark:text-gray-50">
+        總覽
+      </h1>
+
+      <Suspense fallback={<BlockSkeleton className="mt-4 h-36" />}>
+        <NetWorthSection snapshotsPromise={q.snapshots} today={today} />
+      </Suspense>
+
+      {/* 提醒有項目才出現，載入中不佔位 */}
+      <Suspense fallback={null}>
+        <RemindersSection
+          budgetPromise={q.budget}
+          loansPromise={q.loanRows}
+          maintenancePromise={q.maintenance}
+          today={today}
+        />
+      </Suspense>
+
+      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+        <Suspense fallback={<BlockSkeleton className="h-52" />}>
+          <ExpenseCard
+            expenseTrendPromise={q.expenseTrend}
+            budgetPromise={q.budget}
+            month={month}
+          />
+        </Suspense>
+
+        <Suspense fallback={<BlockSkeleton className="h-52" />}>
+          <FamilyCard familyPromise={q.family} month={month} />
+        </Suspense>
+
+        <Suspense fallback={<BlockSkeleton className="h-52" />}>
+          <AssetCard snapshotsPromise={q.snapshots} today={today} />
+        </Suspense>
+      </div>
+
+      <p className="mt-3 text-xs text-gray-400 dark:text-gray-500">
+        家庭支出與家庭頁「合併」同口徑。資產數字取自最新每日快照；開「資產」頁會以即時股價重算並更新快照。迷你折線為近 {SPARK_MONTHS} 個完整月份（記帳不含當月、家庭只到帳戶與卡單都已匯入的月份；資產為近 90 筆快照）。記帳年累計不含當月。
+      </p>
+    </main>
   );
-  const familySparkEnd = familyComplete.at(-1) ?? shiftMonth(month, -1);
+}
 
-  // ===== 提醒 =====
+// ===== 資產（主卡） =====
+async function NetWorthSection({
+  snapshotsPromise,
+  today,
+}: {
+  snapshotsPromise: Queries["snapshots"];
+  today: string;
+}) {
+  const snapshots = await snapshotsPromise;
+  const { latest, base, netWorth, netWorthChange, totalAssets, totalLiabilities } =
+    summarizeSnapshots(snapshots, today);
+  return (
+      <SpendingHero
+        label="淨資產"
+        value={netWorth}
+        lines={[
+          [
+            <ChangeBadge
+              key="c"
+              change={netWorthChange}
+              label={base && base !== latest ? `較 ${base.date.slice(5)}` : "較前期"}
+              upIsGood
+            />,
+            `快照 ${latest?.date ?? "—"}`,
+          ],
+        ]}
+        meter={
+          totalAssets > 0
+            ? {
+                ratio: totalLiabilities / totalAssets,
+                label: `負債佔總資產 ${pct(totalLiabilities / totalAssets)}`,
+              }
+            : undefined
+        }
+      />
+  );
+}
+
+// ===== 提醒 =====
+async function RemindersSection({
+  budgetPromise,
+  loansPromise,
+  maintenancePromise,
+  today,
+}: {
+  budgetPromise: Queries["budget"];
+  loansPromise: Queries["loanRows"];
+  maintenancePromise: Queries["maintenance"];
+  today: string;
+}) {
+  const [budget, loanRows, maintenance] = await Promise.all([
+    budgetPromise,
+    loansPromise,
+    maintenancePromise,
+  ]);
   const mileageUpdatedOn = maintenance.settings.mileageUpdatedOn;
   const mileageStaleDays =
     mileageUpdatedOn !== null ? diffDays(today, mileageUpdatedOn) : null;
@@ -250,37 +364,10 @@ export default async function DashboardPage() {
       : []),
   ];
 
+  if (reminders.length === 0) {
+    return null;
+  }
   return (
-    <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8">
-      <h1 className="text-2xl font-bold tracking-tight text-gray-950 dark:text-gray-50">
-        總覽
-      </h1>
-
-      <SpendingHero
-        label="淨資產"
-        value={netWorth}
-        lines={[
-          [
-            <ChangeBadge
-              key="c"
-              change={netWorthChange}
-              label={base && base !== latest ? `較 ${base.date.slice(5)}` : "較前期"}
-              upIsGood
-            />,
-            `快照 ${latest?.date ?? "—"}`,
-          ],
-        ]}
-        meter={
-          totalAssets > 0
-            ? {
-                ratio: totalLiabilities / totalAssets,
-                label: `負債佔總資產 ${pct(totalLiabilities / totalAssets)}`,
-              }
-            : undefined
-        }
-      />
-
-      {reminders.length > 0 && (
         <section className="mt-3 rounded-2xl bg-amber-50 p-4 ring-1 ring-inset ring-amber-500/30 dark:bg-amber-950/20 dark:ring-amber-400/30">
           <h2 className="text-sm font-medium text-amber-800 dark:text-amber-300">
             提醒 · {reminders.length} 項
@@ -298,9 +385,25 @@ export default async function DashboardPage() {
             ))}
           </ul>
         </section>
-      )}
+  );
+}
 
-      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+// ===== 記帳 =====
+async function ExpenseCard({
+  expenseTrendPromise,
+  budgetPromise,
+  month,
+}: {
+  expenseTrendPromise: Queries["expenseTrend"];
+  budgetPromise: Queries["budget"];
+  month: string;
+}) {
+  const [expenseTrend, budget] = await Promise.all([expenseTrendPromise, budgetPromise]);
+  // 當月尚未結束：年累計不算當月，迷你折線畫到上個月
+  const expense = monthStats(expenseTrend, month, (m) => m < month);
+  const budgetTotal = budget.reduce((s, b) => s + b.budget, 0);
+  const budgetSpent = budget.reduce((s, b) => s + b.spent, 0);
+  return (
         <SummaryCard
           title="記帳"
           href="/expenses"
@@ -319,7 +422,33 @@ export default async function DashboardPage() {
             />
           )}
         </SummaryCard>
+  );
+}
 
+// ===== 家庭 =====
+async function FamilyCard({
+  familyPromise,
+  month,
+}: {
+  familyPromise: Queries["family"];
+  month: string;
+}) {
+  const [
+    bankByMonthCat,
+    cardByMonthCat,
+    [latestStatement],
+    bankStatementMonths,
+    cardStatementMonths,
+  ] = await familyPromise;
+  const familyTrend = monthlyTotals(familyEntriesBySource(bankByMonthCat, cardByMonthCat, "all"));
+  const family = monthStats(familyTrend, month);
+  // 迷你折線畫到帳戶與卡單都已匯入的最後一個月，避免尾端尚未匯入的月份偏低
+  const familyComplete = familyCompleteMonths(
+    bankStatementMonths.map((row) => row.month),
+    cardStatementMonths.map((row) => row.month),
+  );
+  const familySparkEnd = familyComplete.at(-1) ?? shiftMonth(month, -1);
+  return (
         <SummaryCard
           title="家庭"
           href="/family"
@@ -333,7 +462,20 @@ export default async function DashboardPage() {
           ]}
           spark={lastMonths(familyTrend, familySparkEnd, SPARK_MONTHS)}
         />
+  );
+}
 
+// ===== 資產（摘要卡） =====
+async function AssetCard({
+  snapshotsPromise,
+  today,
+}: {
+  snapshotsPromise: Queries["snapshots"];
+  today: string;
+}) {
+  const snapshots = await snapshotsPromise;
+  const { latest, totalAssets, totalLiabilities } = summarizeSnapshots(snapshots, today);
+  return (
         <SummaryCard
           title="資產"
           href="/assets"
@@ -345,11 +487,5 @@ export default async function DashboardPage() {
           ]}
           spark={snapshots.slice(-90).map((s) => Number(s.netWorth))}
         />
-      </div>
-
-      <p className="mt-3 text-xs text-gray-400 dark:text-gray-500">
-        家庭支出與家庭頁「合併」同口徑。資產數字取自最新每日快照；開「資產」頁會以即時股價重算並更新快照。迷你折線為近 {SPARK_MONTHS} 個完整月份（記帳不含當月、家庭只到帳戶與卡單都已匯入的月份；資產為近 90 筆快照）。記帳年累計不含當月。
-      </p>
-    </main>
   );
 }

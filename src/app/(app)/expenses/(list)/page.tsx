@@ -1,5 +1,6 @@
 import { and, desc, gte, isNull, lt, lte, sql } from "drizzle-orm";
 import Link from "next/link";
+import { Suspense } from "react";
 import { addExpense } from "@/app/actions";
 import { AddPanel } from "@/app/add-panel";
 import { BookkeepingChartsPanel } from "@/app/bookkeeping-charts-panel";
@@ -11,16 +12,38 @@ import { MonthPicker } from "@/app/month-picker";
 import { SubmitButton } from "@/app/submit-button";
 import { getDb } from "@/db";
 import { expenses, payables } from "@/db/schema";
+import type { BudgetStatus } from "@/lib/budget";
 import { getBudgetStatus } from "@/lib/budget-query";
 import { CATEGORIES, isCategory } from "@/lib/categories";
 import { shiftMonth, todayTaipei } from "@/lib/dates";
 import { generateRecurringExpenses } from "@/lib/generate-recurring";
 import { duePayablesSummary } from "@/lib/payables";
+import { BlockSkeleton } from "../block-skeleton";
 
 function formatAmount(value: string | number): string {
   return Math.round(Number(value)).toLocaleString("zh-TW");
 }
 
+/** 檢視月份的支出（含明細項目） */
+function fetchMonthRows(month: string) {
+  return getDb().query.expenses.findMany({
+    where: and(
+      gte(expenses.date, `${month}-01`),
+      lt(expenses.date, `${shiftMonth(month, 1)}-01`),
+    ),
+    with: { items: true },
+    orderBy: [desc(expenses.date), desc(expenses.id)],
+  });
+}
+
+type MonthRows = Awaited<ReturnType<typeof fetchMonthRows>>;
+type BudgetPromise = Promise<BudgetStatus[]>;
+
+/**
+ * 記帳明細頁：外框、月份切換與新增表單先出，各區塊各自等需要的資料（Suspense 串流）。
+ * - 定期支出補產生完才查支出相關資料（明細、走勢、分類、預算），補進來的才算得到
+ * - 待繳提醒只查待繳款項，與補產生同時開始
+ */
 export default async function Home({
   searchParams,
 }: {
@@ -33,88 +56,68 @@ export default async function Home({
   const filter =
     categoryParam && isCategory(categoryParam) ? categoryParam : undefined;
 
-  // 開頁時補產生到期的定期支出
-  await generateRecurringExpenses();
-
-  // 預算提醒一律看「實際當月」，與正在檢視的月份無關
   const today = todayTaipei();
-  const currentBudget = await getBudgetStatus(today.slice(0, 7));
-  const overBudget = currentBudget.filter((s) => s.over);
-
   const db = getDb();
-  // 待繳提醒：逾期或今年到期、尚未繳的款項
-  const duePayables = duePayablesSummary(
-    await db
-      .select({ dueDate: payables.dueDate, paidOn: payables.paidOn, amount: payables.amount })
-      .from(payables)
-      .where(and(isNull(payables.paidOn), lte(payables.dueDate, `${today.slice(0, 4)}-12-31`))),
-    today,
+
+  // 開頁時補產生到期的定期支出；支出相關查詢都接在它後面
+  const generatedPromise = generateRecurringExpenses();
+  // 預算提醒一律看「實際當月」，與正在檢視的月份無關
+  const currentBudgetPromise: BudgetPromise = generatedPromise.then(() =>
+    getBudgetStatus(today.slice(0, 7)),
   );
-  const rows = await db.query.expenses.findMany({
-    where: and(
-      gte(expenses.date, `${month}-01`),
-      lt(expenses.date, `${shiftMonth(month, 1)}-01`),
-    ),
-    with: { items: true },
-    orderBy: [desc(expenses.date), desc(expenses.id)],
-  });
+  // 待繳提醒：逾期或今年到期、尚未繳的款項（與支出無關，直接開始查）
+  const duePayablesPromise = db
+    .select({ dueDate: payables.dueDate, paidOn: payables.paidOn, amount: payables.amount })
+    .from(payables)
+    .where(and(isNull(payables.paidOn), lte(payables.dueDate, `${today.slice(0, 4)}-12-31`)))
+    .then((rows) => duePayablesSummary(rows, today));
+  const rowsPromise = generatedPromise.then(() => fetchMonthRows(month));
 
   // 每月加總（趨勢線圖、當年支出用），區間切換在前端做
   const monthExpr = sql<string>`to_char(${expenses.date}, 'YYYY-MM')`;
-  const trend = await db
-    .select({
-      month: monthExpr,
-      total: sql<number>`sum(${expenses.amount})::float`,
-    })
-    .from(expenses)
-    .groupBy(monthExpr)
-    .orderBy(monthExpr);
+  const trendPromise = generatedPromise.then(() =>
+    db
+      .select({
+        month: monthExpr,
+        total: sql<number>`sum(${expenses.amount})::float`,
+      })
+      .from(expenses)
+      .groupBy(monthExpr)
+      .orderBy(monthExpr),
+  );
 
   // 每月 × 分類加總（當月與年度圓餅圖用，年度可選任一年故取全部）
-  const categoryByMonth = await db
-    .select({
-      month: monthExpr,
-      category: expenses.category,
-      total: sql<number>`sum(${expenses.amount})::float`,
-    })
-    .from(expenses)
-    .groupBy(monthExpr, expenses.category);
+  const categoryByMonthPromise = generatedPromise.then(() =>
+    db
+      .select({
+        month: monthExpr,
+        category: expenses.category,
+        total: sql<number>`sum(${expenses.amount})::float`,
+      })
+      .from(expenses)
+      .groupBy(monthExpr, expenses.category),
+  );
 
   // 主卡預算條：檢視月份每個有設預算的分類各一條
-  const budget =
-    month === today.slice(0, 7) ? currentBudget : await getBudgetStatus(month);
+  const budgetPromise: BudgetPromise =
+    month === today.slice(0, 7)
+      ? currentBudgetPromise
+      : generatedPromise.then(() => getBudgetStatus(month));
 
-  const total = rows.reduce((sum, row) => sum + Number(row.amount), 0);
-  const byCategory = new Map<string, number>();
-  for (const row of rows) {
-    byCategory.set(
-      row.category,
-      (byCategory.get(row.category) ?? 0) + Number(row.amount),
-    );
-  }
-  const categorySummary = [...byCategory.entries()].sort((a, b) => b[1] - a[1]);
-
-  // 列表依分類過濾；總計與圖表維持整月數據
-  const visible = filter
-    ? rows.filter((row) => row.category === filter)
-    : rows;
   const monthHref = (m: string) =>
     filter ? `/expenses?month=${m}&category=${encodeURIComponent(filter)}` : `/expenses?month=${m}`;
 
   return (
     <>
-        <BudgetAlert overBudget={overBudget} today={today} />
-        {duePayables.count > 0 && (
-          <Link
-            href="/expenses/payables"
-            className="mt-5 flex items-center justify-between gap-3 rounded-xl bg-amber-50 dark:bg-amber-950/20 px-4 py-3 text-sm ring-1 ring-inset ring-amber-500/20 dark:ring-amber-400/30 hover:bg-amber-100 dark:hover:bg-amber-950/40"
-          >
-            <span className="text-amber-800 dark:text-amber-300">
-              今年有 {duePayables.count} 筆待繳款項，合計 {formatAmount(duePayables.total)}
-            </span>
-            <span className="shrink-0 text-amber-700 dark:text-amber-400">前往 →</span>
-          </Link>
-        )}
+        <Suspense fallback={null}>
+          <BudgetAlertSection
+            currentBudgetPromise={currentBudgetPromise}
+            today={today}
+          />
+        </Suspense>
+        <Suspense fallback={null}>
+          <DuePayablesSection duePayablesPromise={duePayablesPromise} />
+        </Suspense>
         <div className="mt-5 flex flex-wrap items-end justify-between gap-4">
           <div className="flex items-center gap-2">
             <Link
@@ -135,15 +138,23 @@ export default async function Home({
           </div>
         </div>
 
-        {(categoryByMonth.length > 0 || trend.length > 0) && (
-          <BookkeepingChartsPanel
-            categoryByMonth={categoryByMonth}
-            trend={trend}
+        <Suspense
+          fallback={
+            <>
+              <BlockSkeleton className="mt-4 h-32" />
+              <BlockSkeleton className="mt-3 h-80" />
+              <BlockSkeleton className="mt-3 h-72" />
+            </>
+          }
+        >
+          <ChartsSection
+            trendPromise={trendPromise}
+            categoryByMonthPromise={categoryByMonthPromise}
+            budgetPromise={budgetPromise}
             month={month}
             currentMonth={today.slice(0, 7)}
-            budget={budget}
           />
-        )}
+        </Suspense>
 
         <AddPanel title="支出明細" buttonLabel="新增支出">
         <ExpenseAddModes
@@ -196,6 +207,108 @@ export default async function Home({
         />
         </AddPanel>
 
+        <Suspense fallback={<BlockSkeleton className="mt-4 h-64" />}>
+          <ExpenseListSection rowsPromise={rowsPromise} month={month} filter={filter} />
+        </Suspense>
+    </>
+  );
+}
+
+async function BudgetAlertSection({
+  currentBudgetPromise,
+  today,
+}: {
+  currentBudgetPromise: BudgetPromise;
+  today: string;
+}) {
+  const currentBudget = await currentBudgetPromise;
+  const overBudget = currentBudget.filter((s) => s.over);
+  return <BudgetAlert overBudget={overBudget} today={today} />;
+}
+
+async function DuePayablesSection({
+  duePayablesPromise,
+}: {
+  duePayablesPromise: Promise<{ count: number; total: number }>;
+}) {
+  const duePayables = await duePayablesPromise;
+  if (duePayables.count === 0) {
+    return null;
+  }
+  return (
+          <Link
+            href="/expenses/payables"
+            className="mt-5 flex items-center justify-between gap-3 rounded-xl bg-amber-50 dark:bg-amber-950/20 px-4 py-3 text-sm ring-1 ring-inset ring-amber-500/20 dark:ring-amber-400/30 hover:bg-amber-100 dark:hover:bg-amber-950/40"
+          >
+            <span className="text-amber-800 dark:text-amber-300">
+              今年有 {duePayables.count} 筆待繳款項，合計 {formatAmount(duePayables.total)}
+            </span>
+            <span className="shrink-0 text-amber-700 dark:text-amber-400">前往 →</span>
+          </Link>
+  );
+}
+
+async function ChartsSection({
+  trendPromise,
+  categoryByMonthPromise,
+  budgetPromise,
+  month,
+  currentMonth,
+}: {
+  trendPromise: Promise<{ month: string; total: number }[]>;
+  categoryByMonthPromise: Promise<{ month: string; category: string; total: number }[]>;
+  budgetPromise: BudgetPromise;
+  month: string;
+  currentMonth: string;
+}) {
+  // 一起等，任一失敗時其他的錯誤也有人接
+  const [trend, categoryByMonth, budget] = await Promise.all([
+    trendPromise,
+    categoryByMonthPromise,
+    budgetPromise,
+  ]);
+  if (categoryByMonth.length === 0 && trend.length === 0) {
+    return null;
+  }
+  return (
+          <BookkeepingChartsPanel
+            categoryByMonth={categoryByMonth}
+            trend={trend}
+            month={month}
+            currentMonth={currentMonth}
+            budget={budget}
+          />
+  );
+}
+
+async function ExpenseListSection({
+  rowsPromise,
+  month,
+  filter,
+}: {
+  rowsPromise: Promise<MonthRows>;
+  month: string;
+  filter: string | undefined;
+}) {
+  const rows = await rowsPromise;
+
+  const total = rows.reduce((sum, row) => sum + Number(row.amount), 0);
+  const byCategory = new Map<string, number>();
+  for (const row of rows) {
+    byCategory.set(
+      row.category,
+      (byCategory.get(row.category) ?? 0) + Number(row.amount),
+    );
+  }
+  const categorySummary = [...byCategory.entries()].sort((a, b) => b[1] - a[1]);
+
+  // 列表依分類過濾；總計與圖表維持整月數據
+  const visible = filter
+    ? rows.filter((row) => row.category === filter)
+    : rows;
+
+  return (
+    <>
         {categorySummary.length > 0 && (
           <ul className="mt-4 flex flex-wrap gap-2">
             <li>

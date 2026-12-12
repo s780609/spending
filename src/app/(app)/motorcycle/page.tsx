@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import {
   addMaintenanceRecord,
   deleteMaintenanceRecord,
@@ -141,6 +142,34 @@ function badgeText(s: MaintenanceStatus): string {
   return urgency === "soon" ? "快到了" : "正常";
 }
 
+/** 區塊載入中的骨架（高度貼近實際內容，避免載完時版面大幅跳動） */
+function BlockSkeleton({ className }: { className: string }) {
+  return (
+    <div
+      className={`animate-pulse rounded-2xl bg-gray-200/70 dark:bg-gray-700/70 ${className}`}
+    />
+  );
+}
+
+type MaintenanceData = Awaited<ReturnType<typeof getMaintenanceData>>;
+type DataPromise = Promise<MaintenanceData>;
+
+/** 依急迫程度分組、預估到期日（各區塊共用的計算） */
+function classify({ status, dailyKm, mileageAsOf }: MaintenanceData) {
+  const sorted = sortByUrgency(status);
+  const predicted = new Map(
+    status.map((s) => [s.key, predictDueDate(s, dailyKm, mileageAsOf)]),
+  );
+  const byUrgency = (u: Urgency) => sorted.filter((s) => urgencyOf(s) === u);
+  return {
+    sorted,
+    predicted,
+    due: byUrgency("due"),
+    soon: byUrgency("soon"),
+    ok: byUrgency("ok"),
+  };
+}
+
 /** 單一保養項目卡：名稱＋狀態、間隔用量條、間隔／上次／下次／剩餘（含預估日） */
 function ItemCard({
   s,
@@ -194,43 +223,19 @@ function ItemCard({
   );
 }
 
+/**
+ * 機車保養頁：標題、更新里程表單與外框先出，各區塊各自等保養資料、載好就顯示（Suspense 串流）。
+ */
 export default async function MotorcyclePage() {
   const today = todayTaipei();
-  const { status, records, settings, estMileage, dailyKm, mileageAsOf } =
-    await getMaintenanceData(today);
-
-  const dueItems: DueItem[] = status
-    .filter((s) => s.due)
-    .map((s) => ({
-      key: s.key,
-      name: s.name,
-      action: s.inspectOnly ? "檢查" : "更換",
-      detail: dueDetail(s),
-    }));
-
-  const sorted = sortByUrgency(status);
-  const predicted = new Map(
-    status.map((s) => [s.key, predictDueDate(s, dailyKm, mileageAsOf)]),
-  );
-  const byUrgency = (u: Urgency) => sorted.filter((s) => urgencyOf(s) === u);
-  const due = byUrgency("due");
-  const soon = byUrgency("soon");
-  const ok = byUrgency("ok");
-  const next = sorted[0];
-
-  const staleDays =
-    settings.mileageUpdatedOn !== null ? diffDays(today, settings.mileageUpdatedOn) : null;
-  const stale = staleDays !== null && staleDays > MILEAGE_STALE_DAYS;
-
-  const year = today.slice(0, 4);
-  const yearCost = records
-    .filter((r) => r.date.startsWith(`${year}-`) && r.cost !== null)
-    .reduce((sum, r) => sum + (r.cost ?? 0), 0);
-  const visits = groupVisits(records);
+  // 開頁就開始查，各區塊共用同一份結果
+  const dataPromise: DataPromise = getMaintenanceData(today);
 
   return (
     <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8 pb-24 sm:pb-8">
-      <MaintenanceAlert dueItems={dueItems} today={today} />
+      <Suspense fallback={null}>
+        <AlertSection dataPromise={dataPromise} today={today} />
+      </Suspense>
 
       <h1 className="mt-1 text-2xl font-bold tracking-tight text-gray-950 dark:text-gray-50">
         機車保養
@@ -244,10 +249,13 @@ export default async function MotorcyclePage() {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <p className="text-xs text-gray-600 dark:text-gray-400">目前里程</p>
-            <p className="mt-1 text-3xl font-bold tracking-tight tabular-nums text-gray-950 dark:text-gray-50">
-              {fmtNum(estMileage)}
-              <span className="ml-1 text-base font-medium text-gray-400 dark:text-gray-500">km</span>
-            </p>
+            <Suspense
+              fallback={
+                <div className="mt-1 h-9 w-36 animate-pulse rounded-lg bg-gray-200/70 dark:bg-gray-700/70" />
+              }
+            >
+              <MileageValue dataPromise={dataPromise} />
+            </Suspense>
           </div>
           <form action={updateBikeMileage} className="flex items-center gap-2">
             <input
@@ -265,6 +273,107 @@ export default async function MotorcyclePage() {
             </SubmitButton>
           </form>
         </div>
+        <Suspense
+          fallback={
+            <div className="mt-2 h-32 animate-pulse rounded-xl bg-gray-200/70 dark:bg-gray-700/70" />
+          }
+        >
+          <OverviewDetails dataPromise={dataPromise} today={today} />
+        </Suspense>
+      </section>
+
+      {/* ===== 新增保養紀錄（可一次勾多項）：預設里程要等資料 ===== */}
+      <Suspense fallback={<BlockSkeleton className="mt-3 h-96" />}>
+        <AddRecordForm dataPromise={dataPromise} today={today} />
+      </Suspense>
+
+      {/* ===== 各項目：依急迫程度排序，正常的收合 ===== */}
+      <Suspense fallback={<BlockSkeleton className="mt-8 h-64" />}>
+        <ItemsSection dataPromise={dataPromise} today={today} />
+      </Suspense>
+
+      {/* ===== 保養紀錄：同日同里程合成一次進廠 ===== */}
+      <section className="mt-8">
+        <h2 className="text-sm font-semibold text-gray-600 dark:text-gray-400">保養紀錄</h2>
+        <Suspense fallback={<BlockSkeleton className="mt-3 h-40" />}>
+          <VisitsList dataPromise={dataPromise} />
+        </Suspense>
+      </section>
+
+      {/* ===== 設定（很少改，收在最下面） ===== */}
+      <details className="group mt-8">
+        <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold text-gray-600 dark:text-gray-400 [&::-webkit-details-marker]:hidden">
+          <svg
+            className="h-4 w-4 shrink-0 text-gray-400 transition-transform group-open:rotate-90 dark:text-gray-500"
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path d="M7 5l6 5-6 5z" />
+          </svg>
+          設定
+        </summary>
+        <Suspense fallback={<BlockSkeleton className="mt-3 h-28" />}>
+          <SettingsForm dataPromise={dataPromise} />
+        </Suspense>
+      </details>
+    </main>
+  );
+}
+
+async function AlertSection({
+  dataPromise,
+  today,
+}: {
+  dataPromise: DataPromise;
+  today: string;
+}) {
+  const { status } = await dataPromise;
+  const dueItems: DueItem[] = status
+    .filter((s) => s.due)
+    .map((s) => ({
+      key: s.key,
+      name: s.name,
+      action: s.inspectOnly ? "檢查" : "更換",
+      detail: dueDetail(s),
+    }));
+  return <MaintenanceAlert dueItems={dueItems} today={today} />;
+}
+
+async function MileageValue({ dataPromise }: { dataPromise: DataPromise }) {
+  const { estMileage } = await dataPromise;
+  return (
+            <p className="mt-1 text-3xl font-bold tracking-tight tabular-nums text-gray-950 dark:text-gray-50">
+              {fmtNum(estMileage)}
+              <span className="ml-1 text-base font-medium text-gray-400 dark:text-gray-500">km</span>
+            </p>
+  );
+}
+
+/** 主卡下半：里程更新狀態、各急迫程度數量、下一個該處理的項目 */
+async function OverviewDetails({
+  dataPromise,
+  today,
+}: {
+  dataPromise: DataPromise;
+  today: string;
+}) {
+  const data = await dataPromise;
+  const { records, settings, dailyKm } = data;
+  const { sorted, predicted, due, soon, ok } = classify(data);
+  const next = sorted[0];
+
+  const staleDays =
+    settings.mileageUpdatedOn !== null ? diffDays(today, settings.mileageUpdatedOn) : null;
+  const stale = staleDays !== null && staleDays > MILEAGE_STALE_DAYS;
+
+  const year = today.slice(0, 4);
+  const yearCost = records
+    .filter((r) => r.date.startsWith(`${year}-`) && r.cost !== null)
+    .reduce((sum, r) => sum + (r.cost ?? 0), 0);
+
+  return (
+      <>
         <p className="mt-1 flex flex-wrap gap-x-1.5 text-xs text-gray-600 dark:text-gray-400">
           <span className={stale ? "font-medium text-amber-600 dark:text-amber-400" : ""}>
             {staleDays === null
@@ -315,9 +424,19 @@ export default async function MotorcyclePage() {
             {predicted.get(next.key) && `（${predictedText(predicted.get(next.key)!, today)}）`}
           </p>
         )}
-      </section>
+      </>
+  );
+}
 
-      {/* ===== 新增保養紀錄（可一次勾多項） ===== */}
+async function AddRecordForm({
+  dataPromise,
+  today,
+}: {
+  dataPromise: DataPromise;
+  today: string;
+}) {
+  const { estMileage } = await dataPromise;
+  return (
       <form action={addMaintenanceRecord} className={`mt-3 ${CARD}`}>
         <h2 className="text-sm font-medium text-gray-950 dark:text-gray-50">記一筆保養</h2>
         {(["routine", "major"] as const).map((group) => (
@@ -381,8 +500,19 @@ export default async function MotorcyclePage() {
           里程比目前里程大時會一併更新目前里程。補登舊紀錄請改成當時的日期與里程。
         </p>
       </form>
+  );
+}
 
-      {/* ===== 各項目：依急迫程度排序，正常的收合 ===== */}
+async function ItemsSection({
+  dataPromise,
+  today,
+}: {
+  dataPromise: DataPromise;
+  today: string;
+}) {
+  const { predicted, due, soon, ok } = classify(await dataPromise);
+  return (
+    <>
       {due.length > 0 && (
         <section className="mt-8">
           <h2 className="text-sm font-semibold text-red-600 dark:text-red-400">該處理 · {due.length}</h2>
@@ -423,15 +553,21 @@ export default async function MotorcyclePage() {
           </ul>
         </details>
       )}
+    </>
+  );
+}
 
-      {/* ===== 保養紀錄：同日同里程合成一次進廠 ===== */}
-      <section className="mt-8">
-        <h2 className="text-sm font-semibold text-gray-600 dark:text-gray-400">保養紀錄</h2>
-        {visits.length === 0 ? (
+async function VisitsList({ dataPromise }: { dataPromise: DataPromise }) {
+  const { records } = await dataPromise;
+  const visits = groupVisits(records);
+  if (visits.length === 0) {
+    return (
           <p className="mt-3 text-center text-sm leading-7 text-gray-600 dark:text-gray-400">
             還沒有任何保養紀錄，先記一筆換機油吧。
           </p>
-        ) : (
+    );
+  }
+  return (
           <ul className="mt-3 space-y-2">
             {visits.map((v) => (
               <li key={`${v.date}-${v.mileage}`} className={`${CARD} !p-0`}>
@@ -468,22 +604,12 @@ export default async function MotorcyclePage() {
               </li>
             ))}
           </ul>
-        )}
-      </section>
+  );
+}
 
-      {/* ===== 設定（很少改，收在最下面） ===== */}
-      <details className="group mt-8">
-        <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold text-gray-600 dark:text-gray-400 [&::-webkit-details-marker]:hidden">
-          <svg
-            className="h-4 w-4 shrink-0 text-gray-400 transition-transform group-open:rotate-90 dark:text-gray-500"
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            aria-hidden="true"
-          >
-            <path d="M7 5l6 5-6 5z" />
-          </svg>
-          設定
-        </summary>
+async function SettingsForm({ dataPromise }: { dataPromise: DataPromise }) {
+  const { settings } = await dataPromise;
+  return (
         <form action={saveBikeSettings} className={`mt-3 flex flex-wrap items-end gap-3 ${CARD}`}>
           <label className="flex flex-col gap-1 text-xs text-gray-500 dark:text-gray-400">
             起算日（出廠年月）
@@ -501,7 +627,5 @@ export default async function MotorcyclePage() {
             時間制項目（煞車油、電瓶等）尚未有紀錄時，從起算日開始計算。
           </p>
         </form>
-      </details>
-    </main>
   );
 }

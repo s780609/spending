@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import { addBudget, deleteBudget } from "@/app/actions";
 import { DeleteButton } from "@/app/delete-button";
 import { getDb } from "@/db";
@@ -6,6 +7,8 @@ import { asc } from "drizzle-orm";
 import { CATEGORIES } from "@/lib/categories";
 import { getBudgetStatus } from "@/lib/budget-query";
 import { todayTaipei } from "@/lib/dates";
+import type { BudgetStatus } from "@/lib/budget";
+import { BlockSkeleton } from "../block-skeleton";
 
 // 每次請求都讀最新花費與預算，避免建置時打 DB 產生靜態快照
 export const dynamic = "force-dynamic";
@@ -17,15 +20,19 @@ function formatAmount(value: string | number): string {
 // 可設定預算的分類（排除「未分類」這種暫存桶）
 const BUDGET_CATEGORIES = CATEGORIES.filter((c) => c !== "未分類");
 
+/**
+ * 預算頁：標題與設定表單先出，預算清單等資料到了再顯示（Suspense 串流）。
+ * 預算狀態與預算 id 兩個查詢互不相依，同時開始。
+ */
 export default async function BudgetPage() {
   const month = todayTaipei().slice(0, 7);
-  const status = await getBudgetStatus(month);
+  const statusPromise = getBudgetStatus(month);
   // 取 id 供刪除用（getBudgetStatus 只回狀態，不含 id）
-  const rows = await getDb()
+  const idByCategoryPromise = getDb()
     .select()
     .from(budgets)
-    .orderBy(asc(budgets.category), asc(budgets.id));
-  const idByCategory = new Map(rows.map((r) => [r.category, r.id]));
+    .orderBy(asc(budgets.category), asc(budgets.id))
+    .then((rows) => new Map(rows.map((r) => [r.category, r.id])));
 
   return (
     <>
@@ -69,6 +76,31 @@ export default async function BudgetPage() {
         </button>
       </form>
 
+      <Suspense fallback={<BlockSkeleton className="mt-6 h-48" />}>
+        <BudgetListSection
+          statusPromise={statusPromise}
+          idByCategoryPromise={idByCategoryPromise}
+        />
+      </Suspense>
+    </>
+  );
+}
+
+async function BudgetListSection({
+  statusPromise,
+  idByCategoryPromise,
+}: {
+  statusPromise: Promise<BudgetStatus[]>;
+  idByCategoryPromise: Promise<Map<string, number>>;
+}) {
+  // 一起等，任一失敗時另一個的錯誤也有人接
+  const [status, idByCategory] = await Promise.all([
+    statusPromise,
+    idByCategoryPromise,
+  ]);
+
+  return (
+    <>
       {status.length === 0 ? (
         <p className="mt-12 text-center text-sm leading-7 text-gray-600 dark:text-gray-400">
           還沒有設定任何預算，先設一筆手遊預算吧。

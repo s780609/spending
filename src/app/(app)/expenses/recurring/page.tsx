@@ -1,10 +1,12 @@
 import { asc } from "drizzle-orm";
+import { Suspense } from "react";
 import { addRecurring, deleteRecurring } from "@/app/actions";
 import { DeleteButton } from "@/app/delete-button";
 import { RecurringScheduleFields } from "@/app/recurring-schedule-fields";
 import { getDb } from "@/db";
 import { recurringExpenses } from "@/db/schema";
 import { CATEGORIES } from "@/lib/categories";
+import { BlockSkeleton } from "../block-skeleton";
 
 // 每次請求都讀最新規則，避免建置時打 DB 產生靜態快照
 export const dynamic = "force-dynamic";
@@ -38,11 +40,20 @@ function scheduleLabel(rule: {
   return `每月 ${rule.dayOfMonth} 號`;
 }
 
-export default async function RecurringPage() {
-  const rules = await getDb()
+/** 全部定期支出規則（execute() 讓查詢立刻開始，不等區塊 await 才送出） */
+function fetchRules() {
+  return getDb()
     .select()
     .from(recurringExpenses)
-    .orderBy(asc(recurringExpenses.dayOfMonth), asc(recurringExpenses.id));
+    .orderBy(asc(recurringExpenses.dayOfMonth), asc(recurringExpenses.id))
+    .execute();
+}
+
+type RecurringRules = Awaited<ReturnType<typeof fetchRules>>;
+
+/** 定期支出頁：標題與新增表單先出，規則清單等資料到了再顯示（Suspense 串流） */
+export default async function RecurringPage() {
+  const rulesPromise = fetchRules();
 
   return (
     <>
@@ -106,6 +117,22 @@ export default async function RecurringPage() {
           </button>
         </form>
 
+        <Suspense fallback={<BlockSkeleton className="mt-6 h-48" />}>
+          <RecurringListSection rulesPromise={rulesPromise} />
+        </Suspense>
+    </>
+  );
+}
+
+async function RecurringListSection({
+  rulesPromise,
+}: {
+  rulesPromise: Promise<RecurringRules>;
+}) {
+  const rules = await rulesPromise;
+
+  return (
+    <>
         {rules.length === 0 ? (
           <p className="mt-12 text-center text-sm leading-7 text-gray-600 dark:text-gray-400">
             還沒有定期支出，新增一筆吧。

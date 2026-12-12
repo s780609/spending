@@ -1,4 +1,5 @@
 import { asc } from "drizzle-orm";
+import { Suspense } from "react";
 import {
   addPayable,
   deletePayable,
@@ -12,6 +13,7 @@ import { payables } from "@/db/schema";
 import { CATEGORIES } from "@/lib/categories";
 import { todayTaipei } from "@/lib/dates";
 import { payableStatus, type PayableStatus } from "@/lib/payables";
+import { BlockSkeleton } from "../block-skeleton";
 
 // 每次請求都讀最新資料，避免建置時打 DB 產生靜態快照
 export const dynamic = "force-dynamic";
@@ -42,18 +44,20 @@ function formatAmount(value: string | number): string {
   return Math.round(Number(value)).toLocaleString("zh-TW");
 }
 
-export default async function PayablesPage() {
-  const today = todayTaipei();
-  const rows = await getDb()
+/** 全部待繳款項（execute() 讓查詢立刻開始，不等區塊 await 才送出） */
+function fetchPayables() {
+  return getDb()
     .select()
     .from(payables)
-    .orderBy(asc(payables.dueDate), asc(payables.id));
+    .orderBy(asc(payables.dueDate), asc(payables.id))
+    .execute();
+}
 
-  const unpaid = rows.filter((row) => !row.paidOn);
-  const paid = rows
-    .filter((row) => row.paidOn)
-    .sort((a, b) => (b.paidOn ?? "").localeCompare(a.paidOn ?? ""));
-  const unpaidTotal = unpaid.reduce((sum, row) => sum + Number(row.amount), 0);
+type PayableRows = Awaited<ReturnType<typeof fetchPayables>>;
+
+/** 待繳款項頁：標題與新增表單先出，清單等資料到了再顯示（Suspense 串流） */
+export default async function PayablesPage() {
+  const rowsPromise = fetchPayables();
 
   return (
     <>
@@ -106,6 +110,29 @@ export default async function PayablesPage() {
         </SubmitButton>
       </form>
 
+      <Suspense fallback={<BlockSkeleton className="mt-8 h-64" />}>
+        <PayablesListSection rowsPromise={rowsPromise} />
+      </Suspense>
+    </>
+  );
+}
+
+async function PayablesListSection({
+  rowsPromise,
+}: {
+  rowsPromise: Promise<PayableRows>;
+}) {
+  const today = todayTaipei();
+  const rows = await rowsPromise;
+
+  const unpaid = rows.filter((row) => !row.paidOn);
+  const paid = rows
+    .filter((row) => row.paidOn)
+    .sort((a, b) => (b.paidOn ?? "").localeCompare(a.paidOn ?? ""));
+  const unpaidTotal = unpaid.reduce((sum, row) => sum + Number(row.amount), 0);
+
+  return (
+    <>
       {rows.length === 0 ? (
         <p className="mt-12 text-center text-sm leading-7 text-gray-600 dark:text-gray-400">
           目前沒有待繳款項。
